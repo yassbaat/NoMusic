@@ -1,7 +1,6 @@
-// Shared worker holding the one copy of the model for every tab (the network
-// alone needs about 240 MiB of WebAssembly memory). Each tab's worker gets its own
-// MessagePort here and sends separation requests with a priority: the chunk a
-// playing video needs now goes before look-ahead work from any tab.
+// Shared worker holding one active model session for every tab. Each tab's
+// worker gets its own MessagePort and sends separation requests with a priority
+// and the user's selected model/backend configuration.
 
 import { createModel } from "./model.js";
 
@@ -10,16 +9,22 @@ const model = createModel();
 function serve(port) {
   port.onmessage = async ({ data }) => {
     if (data?.type === "load") {
-      model.load().then(
-        (seconds) => port.postMessage({ type: "ready", seconds }),
+      model.load(data.modelId ?? "tiger-dnr", { webgpu: data.webgpu !== false }).then(
+        ({ seconds, provider, modelId }) => port.postMessage({ type: "ready", seconds, provider, modelId }),
         (error) => port.postMessage({ type: "failed", message: error.message }),
       );
     } else if (data?.type === "ping") {
       port.postMessage({ type: "pong" });
     } else if (data?.type === "run") {
       try {
-        const { mask, ms } = await model.run(data.magnitude, data.priority);
-        port.postMessage({ type: "result", id: data.id, mask, ms }, [mask.buffer]);
+        const { output, ms, provider } = await model.run(data.input, {
+          priority: data.priority,
+          modelId: data.modelId,
+          webgpu: data.webgpu !== false,
+          frames: data.frames,
+          musicWeight: data.musicWeight,
+        });
+        port.postMessage({ type: "result", id: data.id, output, ms, provider }, [output.buffer]);
       } catch (error) {
         port.postMessage({ type: "error", id: data.id, message: error.message });
       }

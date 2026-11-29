@@ -324,16 +324,7 @@ class Mp4Demuxer {
         this.protected = true;
         continue;
       }
-      if (!entry || entry.type !== "mp4a") {
-        this.unsupported = entry?.type;
-        continue;
-      }
-      const channels = readUint(bytes, entry.body + 16, entry.body + 18);
-      const rate = readUint(bytes, entry.body + 24, entry.body + 26);
-      const esds = boxes(bytes, entry.body + 28, entry.end).find((b) => b.type === "esds");
-      const asc = esds && audioSpecificConfig(bytes, esds);
-      if (!asc) continue;
-      const objectType = asc[0] >> 3;
+      if (!entry) continue;
       // Edit list media_time: the encoder priming that MSE trims from the start.
       let editSeconds = 0;
       const edts = child(bytes, trak, "edts");
@@ -344,16 +335,71 @@ class Mp4Demuxer {
         // A negative media time (-1: an empty edit) trims nothing.
         if (!(bytes[at] & 0x80)) editSeconds = readUint(bytes, at, at + size) / timescale;
       }
+
+      const channels = readUint(bytes, entry.body + 16, entry.body + 18);
+      const rate = readUint(bytes, entry.body + 24, entry.body + 26);
+      const subBoxes = boxes(bytes, entry.body + 28, entry.end);
+      let config = null;
+
+      if (entry.type === "mp4a") {
+        const esds = subBoxes.find((b) => b.type === "esds");
+        const asc = esds && audioSpecificConfig(bytes, esds);
+        if (!asc) continue;
+        const objectType = asc[0] >> 3;
+        config = {
+          codec: `mp4a.40.${objectType}`,
+          sampleRate: rate || timescale,
+          numberOfChannels: channels || 2,
+          description: asc,
+        };
+      } else if (entry.type === "Opus") {
+        // Opus inside fragmented MP4 (used by Vimeo, Twitch, etc.): convert big-endian dOps to OpusHead.
+        const dOps = subBoxes.find((b) => b.type === "dOps");
+        let opusChannels = channels || 2;
+        let description;
+        if (dOps && dOps.end - dOps.body >= 11) {
+          const p = dOps.body;
+          opusChannels = bytes[p + 1] || opusChannels;
+          const preSkip = readUint(bytes, p + 2, p + 4);
+          const inputRate = readUint(bytes, p + 4, p + 8) || 48000;
+          const gain = readUint(bytes, p + 8, p + 10);
+          const extraLen = dOps.end - (p + 10);
+          description = new Uint8Array(18 + extraLen);
+          description.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 1, opusChannels], 0); // "OpusHead", v1
+          const dv = new DataView(description.buffer);
+          dv.setUint16(10, preSkip, true);
+          dv.setUint32(12, inputRate, true);
+          dv.setUint16(16, gain, true);
+          description.set(bytes.subarray(p + 10, dOps.end), 18);
+        }
+        config = {
+          codec: "opus",
+          sampleRate: 48000,
+          numberOfChannels: opusChannels,
+          ...(description ? { description } : {}),
+        };
+      } else if (entry.type === "fLaC") {
+        const dfLa = subBoxes.find((b) => b.type === "dfLa");
+        const description = dfLa && dfLa.end > dfLa.body + 4 ? bytes.slice(dfLa.body + 4, dfLa.end) : undefined;
+        config = {
+          codec: "flac",
+          sampleRate: rate || timescale,
+          numberOfChannels: channels || 2,
+          ...(description ? { description } : {}),
+        };
+      } else if (entry.type === ".mp3") {
+        config = {
+          codec: "mp3",
+          sampleRate: rate || timescale,
+          numberOfChannels: channels || 2,
+        };
+      } else {
+        this.unsupported = entry.type;
+        continue;
+      }
+
       this.track = { id, timescale, defaults: trex.get(id) ?? {}, editSeconds };
-      // Live streams repeat the init segment with every fragment: keep one config while it is unchanged.
-      const config = {
-        codec: `mp4a.40.${objectType}`,
-        sampleRate: rate || timescale,
-        numberOfChannels: channels || 2,
-        description: asc,
-      };
       if (configKey(config) !== configKey(this.config)) {
-        // The Web Audio fallback reuses the source's AAC sample description.
         config.sampleEntry = bytes.slice(entry.start, entry.end);
         this.config = config;
       }

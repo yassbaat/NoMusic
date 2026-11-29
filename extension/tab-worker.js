@@ -1,48 +1,90 @@
-// A tab's separation worker. It keeps the captured encoded audio of each video
-// playing in the tab, decodes and resamples the windows the content script
-// asks for (in its priority order), runs them through the model, and sends
-// the vocals back. The model itself lives in a shared worker so every tab uses
-// one copy (see model-worker.js).
-//
-// WebCodecs' AudioDecoder is not available in shared workers, which is why
-// decoding stays in this per-tab worker.
+// A tab's separation worker. Supports both MSE captured streams (WebM/MP4) and
+// direct HTTP(S) <video>/<audio> URLs, across all selectable models:
+//   - "tiger-dnr"     (3-stem INT8: dialogue + effects for music-only, dialogue for voices-only)
+//   - "spleeter-int8" (2-stem INT8: supports shorter 256-frame or 512-frame windows)
+//   - "bandsplit-hq"  (full-band stereo complex-spectrum model)
 
 import { configKey, createDemuxer } from "./demux.js";
 import { canWrap, decodeInFrame } from "./web-audio-decode.js";
 import { connectModel } from "./model-client.js";
-import { analyze, resample, synthesize } from "./dsp.js";
-import { applyFades, chunkIndex, chunkStart, RATE, WINDOW_SAMPLES, WINDOW_SECONDS } from "./grid.js";
+import {
+  analyze,
+  analyzeBandSplit,
+  analyzeTiger,
+  resample,
+  synthesize,
+  synthesizeBandSplit,
+  synthesizeTiger,
+} from "./dsp.js";
+import { applyFades, chunkIndex, chunkStart, gridFor, RATE } from "./grid.js";
 
-const WARMUP_SECONDS = 0.25; // decoder pre-roll before a window starts
+const WARMUP_SECONDS = 0.25;
 const GAP_TOLERANCE = 0.005;
-const LEAD_TOLERANCE = 0.3; // the page asks from 0.25 s before the playhead
-// Encoded audio kept behind the playhead. Players hold at most ~10 minutes of
-// audio in their own buffers; seeking further back makes them append it again.
+const LEAD_TOLERANCE = 0.3;
 const KEEP_BEHIND_SECONDS = 900;
-const MAX_STREAM_BYTES = 64 * 2 ** 20; // far more than 30 minutes of the audio players send
+const MAX_STREAM_BYTES = 64 * 2 ** 20;
+
 let port = null;
 let model = null;
-// stream id -> { id, buffers, frames, removed, bytes, ended, duration, wanted, done, carried, replayed, playing, position }
 const streams = new Map();
 let busy = false;
-let current = null; // the job being separated
-const supported = new Map(); // decoder config -> whether this browser decodes it (a promise)
+let current = null;
+const supported = new Map();
 
 const send = (message, transfer) => port.postMessage(message, transfer ?? []);
 
+function fetchAndDecodeUrl(url) {
+  return new Promise((resolve, reject) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = ({ data }) => {
+      channel.port1.close();
+      if (data?.error) reject(new Error(data.error));
+      else resolve(data);
+    };
+    self.postMessage({ type: "fetch-decode-url", url }, [channel.port2]);
+  });
+}
+
 // ---- captured audio ---------------------------------------------------------
 
-function newStream(id) {
+function newStream(id, config = {}) {
+  const modelId = config.modelId ?? "bandsplit-hq";
+  const mode = config.mode ?? "music-only";
+  const webgpu = config.webgpu === true;
+  const windowFrames = Number(config.windowFrames ?? 256);
+  const musicWeight = Number(config.musicWeight ?? 2.0);
+  const ambientFloor = Number(config.ambientFloor ?? 0) / 100;
+  const keepHighs = config.keepHighs !== false && mode !== "voices-only";
+  const grid = gridFor(modelId, { windowFrames });
   const stream = {
-    id, buffers: new Map(), frames: [], removed: [], bytes: 0, ended: false, duration: Infinity,
-    wanted: [], done: new Map(), playing: false, position: 0, // done: k -> where its audio was cut by the stream's end
-    carried: new Map(), replayed: false, // chunks an earlier worker made, until checked against this one's audio
+    id,
+    modelId,
+    mode,
+    webgpu,
+    windowFrames,
+    musicWeight,
+    ambientFloor,
+    keepHighs,
+    grid,
+    buffers: new Map(),
+    frames: [],
+    removed: [],
+    bytes: 0,
+    ended: false,
+    duration: Infinity,
+    wanted: [],
+    done: new Map(),
+    playing: false,
+    position: 0,
+    carried: new Map(),
+    replayed: false,
+    pcm: null, // for direct HTTP(S) <video>/<audio> sources: { channels: [L, R], rate, duration }
+    pcmLoading: false,
   };
   streams.set(id, stream);
   return stream;
 }
 
-// A fingerprint of the audio a chunk is made from: its frames' times and bytes.
 function fingerprint(frames) {
   let hash = 0x811c9dc5;
   for (const { time, data } of frames) {
@@ -52,10 +94,11 @@ function fingerprint(frames) {
   return hash >>> 0;
 }
 
-const sameFrame = (a, b) => Math.abs(a.time - b.time) < 1e-4 && a.data.length === b.data.length &&
+const sameFrame = (a, b) =>
+  Math.abs(a.time - b.time) < 1e-4 &&
+  a.data.length === b.data.length &&
   a.data.every((byte, i) => byte === b.data[i]);
 
-// Index of the first frame at or after `time` in a list sorted by time.
 function firstFrom(list, time) {
   let lo = 0;
   let hi = list.length;
@@ -67,14 +110,11 @@ function firstFrom(list, time) {
   return lo;
 }
 
-const inWindow = (k, from, to) => chunkStart(k) + GAP_TOLERANCE < to && chunkStart(k) + WINDOW_SECONDS - GAP_TOLERANCE > from;
+const inWindow = (stream, k, from, to) =>
+  chunkStart(k, stream.grid) + GAP_TOLERANCE < to &&
+  chunkStart(k, stream.grid) + stream.grid.windowSeconds - GAP_TOLERANCE > from;
 const widen = (span, from, to) => (span ? [Math.min(span[0], from), Math.max(span[1], to)] : [from, to]);
 
-// Frames stay sorted by time. As in the browser's own buffer, newer audio
-// replaces the frames it overlaps: appending the same audio again changes
-// nothing (also where the player removed it before), other audio there
-// (another audio track) replaces it. Returns the spans of time with different
-// audio and with audio where there was none.
 function addFrames(stream, buffer, frames) {
   const list = stream.frames;
   const spans = { replaced: null, added: null };
@@ -100,9 +140,6 @@ function addFrames(stream, buffer, frames) {
   return spans;
 }
 
-// Frames of `buffer` starting in [start, end): audio the player removed. In
-// the windows of made chunks they are remembered, so that the same audio
-// appended again (a player refilling its buffer) changes nothing.
 function removeFrames(stream, buffer, start, end) {
   const kept = [];
   const gone = [];
@@ -111,31 +148,25 @@ function removeFrames(stream, buffer, start, end) {
       kept.push(frame);
     } else {
       stream.bytes -= frame.data.length;
-      if ([...stream.done.keys()].some((k) => inWindow(k, frame.time, frame.time + frame.duration))) gone.push(frame);
+      if ([...stream.done.keys()].some((k) => inWindow(stream, k, frame.time, frame.time + frame.duration))) gone.push(frame);
     }
   }
   stream.frames = kept;
   if (gone.length) stream.removed = [...stream.removed, ...gone].sort((a, b) => a.time - b.time);
 }
 
-// Audio changed: chunks made from what was there before must be made again.
-// The page drops them and asks again; one being made now is dropped. Other
-// audio changes a chunk; audio where there was none only changes one that was
-// cut short by the end of the stream (which was not the end after all).
 function invalidate(stream, { replaced, added }) {
-  const changes = (k, cut) => (replaced && inWindow(k, ...replaced)) ||
-    (added && added[1] > cut + GAP_TOLERANCE && inWindow(k, ...added));
+  const changes = (k, cut) =>
+    (replaced && inWindow(stream, k, ...replaced)) ||
+    (added && added[1] > cut + GAP_TOLERANCE && inWindow(stream, k, ...added));
   if (current?.stream === stream && changes(current.k, current.cut)) current.stale = true;
   const changed = [...stream.done].filter(([k, cut]) => changes(k, cut)).map(([k]) => k);
   for (const k of changed) stream.done.delete(k);
   if (changed.length) send({ type: "changed", streamId: stream.id, chunks: changed });
 }
 
-// Audio in chunk k's window after `cut`, where the stream's end cut it short:
-// the end was not the end after all (the player went on, maybe while no
-// worker was watching), and the chunk's silence there is wrong.
 function pastCut(stream, k, cut) {
-  const end = chunkStart(k) + WINDOW_SECONDS;
+  const end = chunkStart(k, stream.grid) + stream.grid.windowSeconds;
   if (cut >= end) return false;
   const list = stream.frames;
   const at = firstFrom(list, cut);
@@ -143,17 +174,21 @@ function pastCut(stream, k, cut) {
   return (before && before.time + before.duration > cut + GAP_TOLERANCE) || (at < list.length && list[at].time < end - GAP_TOLERANCE);
 }
 
-// Chunks the page kept from an earlier worker (made before a sleep, or before
-// the engine started again) are trusted only if this worker, once it has the
-// capture's replay, holds the very audio they were made from: the page drops
-// the others and asks for them again. Audio may have changed while no worker
-// was watching (another audio track, a new buffer).
 function check(stream) {
   const checked = [];
   const changed = [];
   for (const [k, { cut, print }] of stream.carried) {
-    const start = chunkStart(k);
-    const found = run(stream, Math.max(start - WARMUP_SECONDS, 0), Math.min(start + WINDOW_SECONDS, cut));
+    if (stream.pcm) {
+      if (print === 0) {
+        stream.done.set(k, cut);
+        checked.push(k);
+      } else {
+        changed.push(k);
+      }
+      continue;
+    }
+    const start = chunkStart(k, stream.grid);
+    const found = run(stream, Math.max(start - WARMUP_SECONDS, 0), Math.min(start + stream.grid.windowSeconds, cut));
     if (found && !pastCut(stream, k, cut) && fingerprint(stream.frames.slice(found[0], found[1] + 1)) === print) {
       stream.done.set(k, cut);
       checked.push(k);
@@ -166,7 +201,6 @@ function check(stream) {
   if (changed.length) send({ type: "changed", streamId: stream.id, chunks: changed });
 }
 
-// Some builds (e.g. open-source Chromium) cannot decode AAC.
 function decodable(config) {
   if (typeof AudioDecoder === "undefined") return Promise.resolve(canWrap(config));
   const key = configKey(config);
@@ -185,8 +219,8 @@ function onEntry(stream, entry) {
     stream.ended = true;
     return;
   }
-  if (entry.kind === "append" || entry.kind === "remove") stream.ended = false; // both reopen an ended Media Source
-  let buffer = stream.buffers.get(entry.bufferId); // its frames point to it
+  if (entry.kind === "append" || entry.kind === "remove") stream.ended = false;
+  let buffer = stream.buffers.get(entry.bufferId);
   if (entry.kind === "buffer" || entry.kind === "changeType") {
     try {
       const demuxer = createDemuxer(entry.mime);
@@ -194,10 +228,9 @@ function onEntry(stream, entry) {
         buffer = {};
         stream.buffers.set(entry.bufferId, buffer);
       }
-      // A new type keeps the buffer's audio; so does a buffer replayed again.
       Object.assign(buffer, { mime: entry.mime, demuxer, checkedConfig: null });
     } catch {
-      report(stream, "codec", "This video's audio format is not supported.");
+      report(stream, "codec", "This media's audio format is not supported.");
     }
     return;
   }
@@ -207,8 +240,6 @@ function onEntry(stream, entry) {
     return;
   }
   if (entry.kind === "remove" || entry.kind === "removeBuffer") {
-    // Gone from the browser's buffer, so not separated again. Chunks already made
-    // stay: if other audio is appended there, that changes them.
     removeFrames(stream, buffer, entry.start ?? -Infinity, entry.end ?? Infinity);
     if (entry.kind === "removeBuffer") stream.buffers.delete(entry.bufferId);
     return;
@@ -216,30 +247,27 @@ function onEntry(stream, entry) {
   try {
     const frames = buffer.demuxer.push(entry.bytes, entry.offset || 0);
     if (buffer.demuxer.protected) {
-      report(stream, "protected", "This video is copy-protected, so its audio cannot be read.");
+      report(stream, "protected", "This media is copy-protected, so its audio cannot be read.");
       return;
     }
     if (frames.length) {
       const config = buffer.demuxer.config;
       if (config !== buffer.checkedConfig) {
         buffer.checkedConfig = config;
-        decodable(config).then((ok) => ok || report(stream, "codec", `This browser cannot decode this video's audio (${config.codec}).`));
+        decodable(config).then((ok) => ok || report(stream, "codec", `This browser cannot decode this audio (${config.codec}).`));
       }
       for (const frame of frames) frame.config = config;
       invalidate(stream, addFrames(stream, buffer, frames));
     } else if (buffer.demuxer.unsupported) {
-      report(stream, "codec", `This video's audio format (${buffer.demuxer.unsupported}) is not supported.`);
+      report(stream, "codec", `This audio format (${buffer.demuxer.unsupported}) is not supported.`);
     }
   } catch (error) {
     send({ type: "error", streamId: stream.id, message: `Could not read the audio stream: ${error.message}` });
   }
 }
 
-// Frames the page is unlikely to need: more than KEEP_BEHIND_SECONDS behind the
-// playhead, and the farthest from it past MAX_STREAM_BYTES. Audio far ahead
-// stays: the position can be out of date, as on a live stream, whose audio
-// arrives while the video is still at 0, before it jumps to the live edge.
 function evict(stream) {
+  if (stream.pcm) return;
   const list = stream.frames;
   const { position } = stream;
   let first = 0;
@@ -254,9 +282,6 @@ function evict(stream) {
   stream.bytes = bytes;
 }
 
-// The run of contiguous frames that reaches `end`, extended back toward
-// `start`: [first index, last index, run start time], or null if `end` is not
-// covered yet. A seek leaves earlier audio missing, so a run may begin late.
 function run(stream, start, end) {
   const list = stream.frames;
   let lo = 0;
@@ -277,38 +302,32 @@ function run(stream, start, end) {
 }
 
 function streamEnd(stream) {
+  if (stream.pcm) return stream.pcm.duration;
   const last = stream.frames[stream.frames.length - 1];
   const decodedEnd = last ? last.time + last.duration : 0;
   if (stream.ended) return decodedEnd;
-  // Near the media's end, the final frame may stop just short of the duration.
   if (Number.isFinite(stream.duration) && decodedEnd >= stream.duration - 0.25) return decodedEnd;
   return Infinity;
 }
 
-// A chunk can be separated once audio runs unbroken from `from` (the earliest
-// time the page needs) to the window's end. Returns the frame range and the
-// time from which the result is valid.
 function ready(stream, k, from) {
-  const start = chunkStart(k);
-  const end = start + WINDOW_SECONDS;
+  const start = chunkStart(k, stream.grid);
+  const end = start + stream.grid.windowSeconds;
+  if (stream.pcm) {
+    if (start >= stream.pcm.duration) return null;
+    const stop = Math.min(end, stream.pcm.duration);
+    return { range: null, validFrom: start, cut: stop < end ? stop : Infinity };
+  }
   const stop = Math.min(end, streamEnd(stream));
   if (start >= stop) return null;
   const found = run(stream, Math.max(start - WARMUP_SECONDS, 0), stop);
   if (!found) return null;
   const [first, last, runStart] = found;
-  // Audio may begin a little after the requested point. Ahead of the playhead
-  // that is a gap in the media (muxing offsets put the first frame at e.g.
-  // 0.01 s), silent in the browser too: the chunk counts from its start. At the
-  // playhead the earlier audio may just not be captured (after a seek), so the
-  // page plays the chunk only from where its audio starts.
   if (runStart > Math.max(from, start, 0) + LEAD_TOLERANCE) return null;
   const late = from > start && runStart > start + GAP_TOLERANCE;
   return { range: [first, last], validFrom: late ? runStart : start, cut: stop < end ? stop : Infinity };
 }
 
-// Decodes frames of one decoder config. Output is placed at the rate it comes
-// at (an AAC config can state half of it, with SBR). The decoder is closed
-// however it ends.
 async function decode(frames, counts) {
   const first = frames[0].time;
   if (typeof AudioDecoder === "undefined") {
@@ -318,7 +337,7 @@ async function decode(frames, counts) {
   }
   const last = frames[frames.length - 1];
   const seconds = last.time + last.duration - first;
-  const byRate = new Map(); // output sample rate -> { channels, placed }
+  const byRate = new Map();
   let failure = null;
   const decoder = new AudioDecoder({
     output: (data) => {
@@ -362,7 +381,6 @@ async function decode(frames, counts) {
     if (decoder.state !== "closed") decoder.close();
   }
   if (failure) throw failure;
-  // Unfilled samples between decoded frames: timestamp holes the separation would hear as silence.
   for (const [rate, { placed }] of byRate) {
     placed.sort((a, b) => a[0] - b[0]);
     for (let i = 1; i < placed.length; i++) counts.holes += Math.max(0, placed[i][0] - placed[i - 1][1]) / rate;
@@ -371,10 +389,11 @@ async function decode(frames, counts) {
   return [...byRate].map(([rate, { channels }]) => ({ channels, rate, start: first }));
 }
 
-// The window's audio at 44.1 kHz, decoded in runs of one config (a quality
-// switch can change the format, even the sample rate, mid-window). Nothing is
-// decoded with a config this browser cannot decode.
-async function decodeWindow(stream, frames, windowStart) {
+async function decodeWindow(stream, frames, windowStart, windowSamples) {
+  if (stream.pcm) {
+    const resampled = resample(stream.pcm.channels, stream.pcm.rate, 0, windowStart, windowSamples);
+    return { channels: resampled, holesMs: 0, outputs: 1 };
+  }
   const counts = { holes: 0, outputs: 0 };
   let out = null;
   for (let i = 0; i < frames.length;) {
@@ -382,65 +401,112 @@ async function decodeWindow(stream, frames, windowStart) {
     let j = i + 1;
     while (j < frames.length && configKey(frames[j].config) === configKey(config)) j++;
     if (!(await decodable(config))) {
-      report(stream, "codec", `This browser cannot decode this video's audio (${config.codec}).`);
+      report(stream, "codec", `This browser cannot decode this audio (${config.codec}).`);
       throw new Error(`cannot decode ${config.codec}`);
     }
-    for (const run of await decode(frames.slice(i, j), counts)) {
-      const resampled = resample(run.channels, run.rate, run.start, windowStart, WINDOW_SAMPLES);
+    for (const decodedRun of await decode(frames.slice(i, j), counts)) {
+      const resampled = resample(decodedRun.channels, decodedRun.rate, decodedRun.start, windowStart, windowSamples);
       if (!out) out = resampled;
-      else for (let c = 0; c < 2; c++) for (let n = 0; n < WINDOW_SAMPLES; n++) out[c][n] += resampled[c][n];
+      else for (let c = 0; c < 2; c++) for (let n = 0; n < windowSamples; n++) out[c][n] += resampled[c][n];
     }
     i = j;
   }
-  return { channels: out ?? [new Float32Array(WINDOW_SAMPLES), new Float32Array(WINDOW_SAMPLES)], holesMs: counts.holes * 1000, outputs: counts.outputs };
+  return { channels: out ?? [new Float32Array(windowSamples), new Float32Array(windowSamples)], holesMs: counts.holes * 1000, outputs: counts.outputs };
 }
 
 async function separate(stream, job) {
+  const { grid, modelId, mode, webgpu, musicWeight, ambientFloor, keepHighs } = stream;
   const t0 = performance.now();
-  const frames = stream.frames.slice(job.range[0], job.range[1] + 1); // before anything can change the list
-  const print = fingerprint(frames);
-  const windowStart = chunkStart(job.k);
+  const frames = job.range ? stream.frames.slice(job.range[0], job.range[1] + 1) : [];
+  const print = job.range ? fingerprint(frames) : 0;
+  const windowStart = chunkStart(job.k, grid);
   const end = streamEnd(stream);
-  const decoded = await decodeWindow(stream, frames, windowStart);
+  const decoded = await decodeWindow(stream, frames, windowStart, grid.windowSamples);
   const [left, right] = decoded.channels;
-  // Before the captured run (after a seek) and past the media's end the window
-  // is silence; the resampler already reads missing input as zeros.
+
   const runStart = Math.round((job.validFrom - windowStart) * RATE);
   if (runStart > 0) {
-    left.fill(0, 0, Math.min(runStart, WINDOW_SAMPLES));
-    right.fill(0, 0, Math.min(runStart, WINDOW_SAMPLES));
+    left.fill(0, 0, Math.min(runStart, grid.windowSamples));
+    right.fill(0, 0, Math.min(runStart, grid.windowSamples));
   }
   if (Number.isFinite(end)) {
     const cut = Math.max(0, Math.round((end - windowStart) * RATE));
-    left.fill(0, Math.min(cut, WINDOW_SAMPLES));
-    right.fill(0, Math.min(cut, WINDOW_SAMPLES));
+    left.fill(0, Math.min(cut, grid.windowSamples));
+    right.fill(0, Math.min(cut, grid.windowSamples));
   }
+
   const t1 = performance.now();
-  const { spec, magnitude } = analyze(left, right);
-  const t2 = performance.now();
-  const { mask, ms } = await model.run(magnitude, job.priority);
-  const t3 = performance.now();
-  const vocals = synthesize(spec, mask);
-  applyFades([vocals.left, vocals.right], job.k);
+  let vocals;
+  let ms = 0;
+  let provider = "wasm";
+  let t2;
+  let t3;
+
+  if (modelId === "tiger-dnr") {
+    const { mixSpec } = analyzeTiger(left, right);
+    t2 = performance.now();
+    const res = await model.run(mixSpec, { priority: job.priority, modelId, webgpu });
+    ms = res.ms;
+    provider = res.provider;
+    t3 = performance.now();
+    vocals = synthesizeTiger(res.output, mode, { effectsGain: mode === "voices-only" ? 0 : 1.0 });
+  } else if (modelId === "bandsplit-hq") {
+    const { spectrum } = analyzeBandSplit(left, right);
+    t2 = performance.now();
+    const res = await model.run(spectrum, { priority: job.priority, modelId, webgpu });
+    ms = res.ms;
+    provider = res.provider;
+    t3 = performance.now();
+    vocals = synthesizeBandSplit(res.output, { origLeft: left, origRight: right, ambientFloor: mode === "voices-only" ? 0 : ambientFloor });
+  } else {
+    const { spec, magnitude } = analyze(left, right, grid.frames, { keepHighs });
+    t2 = performance.now();
+    const res = await model.run(magnitude, { priority: job.priority, modelId, webgpu, frames: grid.frames, musicWeight });
+    ms = res.ms;
+    provider = res.provider;
+    t3 = performance.now();
+    vocals = synthesize(spec, res.output, grid.frames, { ambientFloor: mode === "voices-only" ? 0 : ambientFloor, keepHighs });
+  }
+
+  // Detect clear music per 0.5 s slice by comparing original vs separated audio.
+  const sliceSamples = Math.round(0.5 * RATE);
+  const sliceCount = Math.ceil(grid.windowSamples / sliceSamples);
+  const musicMap = new Uint8Array(sliceCount);
+  for (let s = 0; s < sliceCount; s++) {
+    const start = s * sliceSamples;
+    const stop = Math.min(start + sliceSamples, grid.windowSamples);
+    let origSum = 0;
+    let diffSum = 0;
+    for (let i = start; i < stop; i++) {
+      const dl = left[i] - vocals.left[i];
+      const dr = right[i] - vocals.right[i];
+      origSum += left[i] * left[i] + right[i] * right[i];
+      diffSum += dl * dl + dr * dr;
+    }
+    const count = 2 * (stop - start);
+    const origRms = Math.sqrt(origSum / count);
+    const musicRms = Math.sqrt(diffSum / count);
+    musicMap[s] = musicRms > 0.008 && musicRms / (origRms + 1e-6) > 0.15 ? 1 : 0;
+  }
+
+  applyFades([vocals.left, vocals.right], job.k, grid.overlapSamples);
   const t4 = performance.now();
   return {
     vocals,
+    musicMap,
     print,
     timing: {
       decode: t1 - t0, stft: t2 - t1, model: ms, wait: t3 - t2 - ms, istft: t4 - t3, total: t4 - t0,
-      holesMs: decoded.holesMs, frames: `${decoded.outputs}/${frames.length}`,
+      provider, modelId, mode, holesMs: decoded.holesMs, frames: `${decoded.outputs}/${frames.length}`,
     },
   };
 }
 
-// The most urgent separable chunk across the tab's streams: the nearest to its
-// playhead (the chunk a video is at first), a playing video's before a paused
-// one's. The shared model orders every tab's jobs by the same numbers.
 function nextJob() {
   let best = null;
   for (const stream of streams.values()) {
-    if (stream.reported || stream.failed) continue;
-    const here = chunkIndex(stream.position);
+    if (stream.reported || stream.failed || stream.pcmLoading) continue;
+    const here = chunkIndex(stream.position, stream.grid);
     for (const { k, from } of stream.wanted) {
       if (stream.done.has(k)) continue;
       const found = ready(stream, k, from);
@@ -462,14 +528,14 @@ async function pump() {
       stream.done.set(job.k, job.cut);
       current = job;
       try {
-        const { vocals, print, timing } = await separate(stream, job);
-        if (streams.get(stream.id) !== stream || job.stale) continue; // dropped, or its audio changed, while it ran
-        // With where the stream's end cut it and what it was made from, for a later worker to check.
-        send({ type: "chunk", streamId: stream.id, k: job.k, validFrom: job.validFrom, cut: job.cut, print, left: vocals.left, right: vocals.right, timing },
-          [vocals.left.buffer, vocals.right.buffer]);
+        const { vocals, musicMap, print, timing } = await separate(stream, job);
+        if (streams.get(stream.id) !== stream || job.stale) continue;
+        send(
+          { type: "chunk", streamId: stream.id, k: job.k, validFrom: job.validFrom, cut: job.cut, print, left: vocals.left, right: vocals.right, musicMap, timing },
+          [vocals.left.buffer, vocals.right.buffer, musicMap.buffer],
+        );
       } catch (error) {
         if (streams.get(stream.id) !== stream || job.stale) continue;
-        // Its session fails closed and drops it; the other streams go on.
         stream.failed = true;
         if (!stream.reported) send({ type: "error", streamId: stream.id, message: `Separation failed: ${error.message}` });
       } finally {
@@ -492,6 +558,8 @@ function stats(stream) {
   return {
     type: "stats",
     streamId: stream?.id,
+    modelId: stream?.modelId,
+    mode: stream?.mode,
     runs: runs.slice(0, 20).map(([a, b]) => [+a.toFixed(2), +b.toFixed(2)]),
     wanted: stream?.wanted ?? [],
     done: [...(stream?.done.keys() ?? [])],
@@ -508,8 +576,57 @@ function onMessage({ data }) {
   const stream = streams.get(data.streamId);
   switch (data.type) {
     case "stream":
-      newStream(data.streamId);
+      newStream(data.streamId, data.config);
       break;
+    case "stream-buffer": {
+      const s = newStream(data.streamId, data.config);
+      s.pcmLoading = true;
+      new Promise((resolve, reject) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = ({ data: reply }) => {
+          channel.port1.close();
+          if (reply?.error) reject(new Error(reply.error));
+          else resolve(reply);
+        };
+        self.postMessage({ type: "decode-audio", file: data.buffer }, [channel.port2, data.buffer]);
+      }).then(
+        ({ channels, rate }) => {
+          if (streams.get(s.id) !== s) return;
+          const duration = channels[0].length / rate;
+          s.pcm = { channels, rate, duration };
+          s.duration = duration;
+          s.ended = true;
+          s.pcmLoading = false;
+          model.load(s.modelId, s.webgpu).then(pump, () => {});
+        },
+        (error) => {
+          if (streams.get(s.id) !== s) return;
+          s.pcmLoading = false;
+          report(s, "source", `Could not decode blob audio: ${error.message}`);
+        },
+      );
+      return;
+    }
+    case "stream-url": {
+      const s = newStream(data.streamId, data.config);
+      s.pcmLoading = true;
+      fetchAndDecodeUrl(data.url).then(
+        ({ channels, rate, duration }) => {
+          if (streams.get(s.id) !== s) return;
+          s.pcm = { channels, rate, duration };
+          s.duration = duration;
+          s.ended = true;
+          s.pcmLoading = false;
+          model.load(s.modelId, s.webgpu).then(pump, () => {});
+        },
+        (error) => {
+          if (streams.get(s.id) !== s) return;
+          s.pcmLoading = false;
+          report(s, "source", `Could not load media audio: ${error.message}`);
+        },
+      );
+      return;
+    }
     case "drop":
       streams.delete(data.streamId);
       return;
@@ -518,7 +635,7 @@ function onMessage({ data }) {
       for (const entry of data.entries) onEntry(stream, entry);
       evict(stream);
       break;
-    case "replayed": // the capture's copy so far has arrived
+    case "replayed":
       if (!stream) return;
       stream.replayed = true;
       check(stream);
@@ -529,16 +646,13 @@ function onMessage({ data }) {
       stream.playing = !!data.playing;
       stream.position = data.position ?? stream.position;
       if (Number.isFinite(data.duration)) stream.duration = data.duration;
-      // Chunks the page evicted can be separated again when it asks later; the
-      // ones it has are watched for changes, those from before this worker
-      // once checked.
       for (const k of data.forget ?? []) {
         stream.done.delete(k);
         stream.carried.delete(k);
       }
       for (const { k, cut, print } of data.have ?? []) if (!stream.done.has(k)) stream.carried.set(k, { cut, print });
       if (stream.replayed && stream.carried.size) check(stream);
-      stream.removed = stream.removed.filter((frame) => [...stream.done.keys()].some((k) => inWindow(k, frame.time, frame.time + frame.duration)));
+      stream.removed = stream.removed.filter((frame) => [...stream.done.keys()].some((k) => inWindow(stream, k, frame.time, frame.time + frame.duration)));
       evict(stream);
       break;
     case "stats":
@@ -550,7 +664,8 @@ function onMessage({ data }) {
     default:
       return;
   }
-  model.load().then(pump, () => {});
+  const active = streams.get(data.streamId);
+  model.load(active?.modelId ?? "bandsplit-hq", active?.webgpu === true).then(pump, () => {});
 }
 
 self.onmessage = (event) => {
@@ -560,10 +675,8 @@ self.onmessage = (event) => {
   }
   if (event.data?.type !== "port") return;
   [port] = event.ports;
-  // A shared model that cannot start, or stops later (its process crashed, say),
-  // ends this worker: the content script starts the engine again (once).
   model = connectModel(event.ports[1], {
-    onReady: (seconds) => send({ type: "model", seconds }),
+    onReady: (info) => send({ type: "model", ...info }),
     onFailure: (message) => send({ type: "error", fatal: true, message }),
   });
   port.onmessage = onMessage;

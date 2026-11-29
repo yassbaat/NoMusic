@@ -1,19 +1,13 @@
-// One AudioContext for every video on the page. Browsers create it suspended
-// until the page may play sound (a user gesture, or the site's autoplay
-// allowance); it is resumed on the next gesture or playback.
+// One AudioContext for every <video> and <audio> element on the page. Browsers
+// create it suspended until the page may play sound (a user gesture, or the
+// site's autoplay allowance); it is resumed on the next gesture or playback.
 
 let context = null;
-const graphs = new WeakMap(); // media element -> its routing, which cannot be undone
+const graphs = new WeakMap(); // media element -> its routing
+const directGraphs = new WeakMap(); // media element -> direct-mute routing (cross-origin HTTP(S) URLs)
 
 export const IN_FIREFOX = chrome.runtime.getURL("").startsWith("moz-extension:");
 
-// Firefox stops a copy of Musicless that is removed or updated without a word
-// to it, while what it set up in the page plays on (docs/how-it-works.md,
-// Browser quirks). So in Firefox all of a routed video's sound passes a gain,
-// its leash, that closes LEASH_SECONDS ahead unless the running copy renews
-// it. Each copy leaves the leash on the video in the page's world, where the
-// next copy finds it, routes the video too, and closes that leash at once,
-// and where the page's capture script sees which videos Musicless routed.
 const LEASH_SECONDS = 3;
 const FADE_SECONDS = 0.05;
 const LEASH_KEY = "musiclessLeash"; // capture.js reads it too
@@ -28,19 +22,18 @@ export function audioContext() {
   return context;
 }
 
-// Suspended (no gesture yet) or interrupted (another app took the audio device).
 export function resumeAudio() {
   if (context?.state === "suspended" || context?.state === "interrupted") context.resume().catch(() => {});
 }
 
-// Route a media element through Web Audio: its own track goes through
-// `original` (muted to silence it) and separated audio plays through `output`.
-// The page's volume and mute still apply to the element; `output` follows them.
-export function routeElement(video) {
-  let graph = graphs.get(video);
+// Route an MSE (blob:) or same-origin media element through Web Audio: its own
+// track goes through `original` (muted to silence it) and separated audio plays
+// through `output`.
+export function routeElement(media) {
+  let graph = graphs.get(media);
   if (!graph) {
     const ctx = audioContext();
-    const element = ctx.createMediaElementSource(video);
+    const element = ctx.createMediaElementSource(media);
     const original = ctx.createGain();
     const output = ctx.createGain();
     const leash = IN_FIREFOX ? ctx.createGain() : null;
@@ -48,32 +41,42 @@ export function routeElement(video) {
     const out = leash ?? ctx.destination;
     element.connect(original).connect(out);
     output.connect(out);
-    graph = { ctx, element, original, output, leash };
-    graphs.set(video, graph);
+    graph = { ctx, element, original, output, leash, directMute: false };
+    graphs.set(media, graph);
     if (IN_FIREFOX) {
       renewLeash(graph);
-      leaveLeash(video, leash);
-      // Timers run seldom in a background tab: playing must not wait for one.
-      video.addEventListener("play", () => renewLeash(graph));
-      // Once a playing video is routed, Firefox plays its own sound about
-      // 130 ms ahead of its picture until the next seek, as heard after Restore
-      // original sound. A seek to where it already is keeps the two together.
-      if (!video.paused && !video.seeking && video.currentTime > 0) video.currentTime = video.currentTime;
+      leaveLeash(media, leash);
+      media.addEventListener("play", () => renewLeash(graph));
+      if (!media.paused && !media.seeking && media.currentTime > 0) media.currentTime = media.currentTime;
     }
   }
   return graph;
 }
 
-// Firefox: route a video an earlier copy of Musicless routed, so its sound
-// carries on through this copy, and close that copy's leash. Its own sound
-// plays until Musicless is turned on for it.
-export function adopt(video) {
-  const earlier = !graphs.has(video) && leashLeftOn(video);
+// Route a direct HTTP(S) <video> or <audio> element without calling
+// createMediaElementSource (which would permanently silence cross-origin media
+// lacking CORS headers). Instead, the element is muted directly while separated
+// audio plays through `output`, and restored when Musicless is turned off.
+export function routeDirectElement(media) {
+  if (graphs.has(media)) return graphs.get(media);
+  let graph = directGraphs.get(media);
+  if (!graph) {
+    const ctx = audioContext();
+    const output = ctx.createGain();
+    output.connect(ctx.destination);
+    graph = { ctx, element: null, original: null, output, leash: null, directMute: true, savedMuted: media.muted };
+    directGraphs.set(media, graph);
+  }
+  return graph;
+}
+
+export function adopt(media) {
+  const earlier = !graphs.has(media) && leashLeftOn(media);
   if (!earlier) return;
   try {
-    routeElement(video);
+    routeElement(media);
   } catch {
-    return; // Nothing else can carry its sound: the earlier copy's plays until its leash closes.
+    return;
   }
   try {
     closeLeashIn(earlier, 0, earlier.gain.value);
@@ -82,18 +85,15 @@ export function adopt(video) {
   }
 }
 
-// Firefox: renew the leash of each video this copy routed, whether or not
-// Musicless is on for it.
 export function renewLeashes() {
-  for (const video of document.querySelectorAll("video")) {
-    const graph = graphs.get(video);
-    if (graph) renewLeash(graph);
+  for (const media of document.querySelectorAll("video, audio")) {
+    const graph = graphs.get(media);
+    if (graph?.leash) renewLeash(graph);
   }
 }
 
 const renewLeash = (graph) => closeLeashIn(graph.leash, LEASH_SECONDS);
 
-// The leash stays at `level` for `seconds` more, then fades out.
 function closeLeashIn(leash, seconds, level = 1) {
   const { gain, context } = leash;
   const now = context.currentTime;
@@ -103,21 +103,18 @@ function closeLeashIn(leash, seconds, level = 1) {
   gain.linearRampToValueAtTime(0, now + seconds + FADE_SECONDS);
 }
 
-function leaveLeash(video, leash) {
+function leaveLeash(media, leash) {
   try {
-    Object.defineProperty(video.wrappedJSObject, LEASH_KEY, { value: leash, configurable: true });
+    Object.defineProperty(media.wrappedJSObject, LEASH_KEY, { value: leash, configurable: true });
   } catch {
-    // A later copy then leaves the video alone: it falls silent once this copy
-    // stops, until Musicless is turned on for it.
+    // Best effort in Firefox.
   }
 }
 
-// The leash an earlier copy left on the video, or null. Read as the browser's
-// own GainNode, so nothing the page put there runs.
-function leashLeftOn(video) {
+function leashLeftOn(media) {
   if (!IN_FIREFOX) return null;
   try {
-    const value = Object.getOwnPropertyDescriptor(video.wrappedJSObject, LEASH_KEY)?.value;
+    const value = Object.getOwnPropertyDescriptor(media.wrappedJSObject, LEASH_KEY)?.value;
     const leash = value && XPCNativeWrapper(value);
     return leash instanceof GainNode ? leash : null;
   } catch {

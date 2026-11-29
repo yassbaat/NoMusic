@@ -1,43 +1,33 @@
-// One video's music removal. The element's audio is routed through Web Audio
-// so its original track can be silenced without touching the page's own
-// volume or mute; the captured audio goes to the engine; separated chunks are
-// scheduled against the video's clock.
-//
-// When Musicless cannot remove the music it fails closed: the original track
-// stays silent and the video pauses until the user chooses Try again (or
-// Reload page) or Play original sound. While a chunk is not ready yet, the video is
-// held (paused) rather than played with music.
-//
-// Until the user turns Musicless on (settings.consented), a session only shows
-// "setup": it reads no audio and leaves the video alone.
+// One media element's (<video> or <audio>) music removal. Supports both MSE
+// (blob:) streaming players and direct HTTP(S) media files across any website.
+// Routes audio through Web Audio (or direct-mute for cross-origin HTTP(S) URLs
+// so CORS never taints playback), runs the user's chosen model and mode
+// (music-only vs. voices-only), and schedules separated chunks against the
+// media clock with fail-closed recovery.
 
-import { resumeAudio, routeElement } from "./audio.js";
-import { chunkIndex, chunkStart, OVERLAP_SAMPLES, RATE } from "./grid.js";
+import { resumeAudio, routeDirectElement, routeElement } from "./audio.js";
+import { chunkIndex, chunkStart, gridFor, RATE } from "./grid.js";
 import { createFailure } from "./failures.js";
 import { reloadPage } from "./navigation.js";
 import { PlaybackIntent } from "./playback-intent.js";
 import { StretchedPlayback } from "./stretch.js";
 
-const AHEAD = 6; // chunks kept ready ahead of the playhead
+const AHEAD = 6;
 const BEHIND = 2;
 const TICK_MS = 250;
-const DRIFT_LIMIT = 0.045; // re-anchor at once beyond this
-const DRIFT_STEADY = 0.015; // or when every reading of the last 2 s is this far off the same way
+const DRIFT_LIMIT = 0.045;
+const DRIFT_STEADY = 0.015;
 const DRIFT_SAMPLES = 8;
 const HOLD_LIMIT_MS = 30000;
 const UNKNOWN_SOURCE_MS = 2000;
-const STALL_MS = 400; // playing, but the clock has not moved for this long
-const SLEEP_MS = 2 * 60 * 1000; // paused, ended or muted this long: let the engine go
-const AUDIO_START_MS = 3000; // after the user's click, the sound starts well within this
-const FADE_SECONDS = 0.004; // time constant of the fade when playback stops
-const OVERLAP_SECONDS = OVERLAP_SAMPLES / RATE;
-// Time-stretched audio (speeds other than 1) is made this far ahead of the
-// context's clock: timers run at least once a second even in background tabs.
+const STALL_MS = 400;
+const SLEEP_MS = 2 * 60 * 1000;
+const AUDIO_START_MS = 3000;
+const FADE_SECONDS = 0.004;
+const CROSSFADE_SECONDS = 0.04; // 40 ms click-free crossfade when toggling on/off
 const STRETCH_AHEAD = 2.5;
-const STRETCH_FIRST = 0.75; // made at once when it starts: well past the next tick
+const STRETCH_FIRST = 0.75;
 
-// Test diagnostics, only in the test harness's copy of the extension: it marks
-// its manifest, which no page can change.
 export const DEBUG = (() => {
   try {
     return chrome.runtime.getManifest().musicless_test === true;
@@ -46,16 +36,18 @@ export const DEBUG = (() => {
   }
 })();
 
-// Media attached as an object (a worker's Media Source, a stream) has no URL:
-// give each object a stable name so a change is still a new source.
 const objectNames = new WeakMap();
 let objectCount = 0;
-function sourceOf(video) {
-  const url = video.currentSrc || video.src;
-  if (url || !video.srcObject) return url || "";
-  if (!objectNames.has(video.srcObject)) objectNames.set(video.srcObject, `object:${++objectCount}`);
-  return objectNames.get(video.srcObject);
+function sourceOf(media) {
+  const url = media.currentSrc || media.src;
+  if (url) return url;
+  if (media.dataset?.musiclessSrcObj) return media.dataset.musiclessSrcObj;
+  if (!media.srcObject) return "";
+  if (!objectNames.has(media.srcObject)) objectNames.set(media.srcObject, `object:${++objectCount}`);
+  return objectNames.get(media.srcObject);
 }
+
+const isHttpUrl = (url) => url.startsWith("http://") || url.startsWith("https://");
 
 export class Session {
   constructor(video, { capture, engine, settings, onChange = () => {} }) {
@@ -64,32 +56,37 @@ export class Session {
     this.engine = engine;
     this.settings = settings;
     this.onChange = onChange;
-    this.on = false; // Musicless wanted for the current source
-    this.failure = null; // while failed closed: createFailure()'s record (failures.js)
+    this.grid = gridFor(settings.model, { windowFrames: settings.windowFrames });
+    this.on = false;
+    this.failure = null;
     this.status = "off";
+    this.musicDetected = false;
     this.graph = null;
-    this.bus = null; // gain node of the current playback run, faded out on stop
-    this.chunks = new Map(); // k -> { buffer, validFrom, cut, print }
-    this.unchecked = new Set(); // chunks kept from an earlier worker, until the current one checked them
-    this.sources = new Map(); // k -> AudioBufferSourceNode, or a StretchedPlayback (stretch.js)
-    this.requested = null; // the last request sent to the worker
+    this.bus = null;
+    this.chunks = new Map();
+    this.unchecked = new Set();
+    this.sources = new Map();
+    this.requested = null;
     this.anchor = null;
     this.sourceUrl = null;
-    this.streamId = null; // the captured stream
-    this.workerId = null; // the worker's copy of it, while attached
+    this.directUrl = null; // non-blob HTTP(S) media URL
+    this.streamId = null;
+    this.workerId = null;
     this.attached = false;
-    this.asleep = false; // let the engine go while paused; wakes on play, seek or unmute
+    this.asleep = false;
     this.unknownSince = null;
     this.idleSince = null;
     this.engineLosses = 0;
     this.holdStarted = 0;
-    this.blockedClick = null; // when the user clicked to start the sound, while it has not started
+    this.blockedClick = null;
     this.lastClock = -1;
     this.lastClockChange = 0;
     this.ticks = 0;
     this.stats = { holds: 0, resyncs: 0, made: 0, timings: [], drift: [], firstAudioMs: null };
     this.events = [];
     this.disposed = false;
+    this.internalMute = false;
+    this.userMuted = video.muted;
     this.intent = new PlaybackIntent(video, () => this.tick());
 
     this.listeners = [];
@@ -99,7 +96,7 @@ export class Session {
     };
     on("seeking", () => {
       this.stopAll();
-      this.requested = null; // the current chunk is needed from the new position
+      this.requested = null;
       this.wake();
     });
     on("seeked", () => this.resync());
@@ -110,16 +107,18 @@ export class Session {
     });
     on("pause", () => this.stopAll());
     on("ratechange", () => this.resync());
-    on("waiting", () => this.stopAll()); // the video is buffering: its clock stops
+    on("waiting", () => this.stopAll());
     on("timeupdate", () => {
       if (video.currentTime !== this.lastClock) this.noteClock();
     });
     on("volumechange", () => {
+      if (!this.internalMute) this.userMuted = video.muted;
       this.applyVolume();
       this.wake();
     });
     on("loadstart", () => this.checkSource());
-    // A reset element fires no pause event: stop what was scheduled at once.
+    on("loadedmetadata", () => this.checkSource());
+    on("canplay", () => this.checkSource());
     on("emptied", () => {
       this.stopAll();
       this.checkSource();
@@ -131,12 +130,51 @@ export class Session {
     this.checkSource();
   }
 
+  pipelineConfig() {
+    return {
+      modelId: this.settings.model ?? "bandsplit-hq",
+      mode: this.settings.mode ?? "music-only",
+      webgpu: this.settings.webgpu === true,
+      windowFrames: Number(this.settings.windowFrames ?? 256),
+      musicWeight: Number(this.settings.musicWeight ?? 2.0),
+      ambientFloor: Number(this.settings.ambientFloor ?? 0),
+      keepHighs: this.settings.keepHighs !== false,
+    };
+  }
+
+  overlapSeconds() {
+    return this.grid.overlapSamples / RATE;
+  }
+
+  silenceOriginal(silent, { smooth = false } = {}) {
+    if (!this.graph) return;
+    if (this.graph.directMute) {
+      this.internalMute = true;
+      try {
+        this.video.muted = silent ? true : this.userMuted;
+      } finally {
+        this.internalMute = false;
+      }
+    } else if (this.graph.original) {
+      const gain = this.graph.original.gain;
+      const target = silent ? 0 : 1;
+      if (smooth) {
+        const now = this.graph.ctx.currentTime;
+        gain.cancelScheduledValues(now);
+        gain.setValueAtTime(gain.value, now);
+        gain.linearRampToValueAtTime(target, now + CROSSFADE_SECONDS);
+      } else {
+        gain.value = target;
+      }
+    }
+  }
+
   // ---- what the button calls -------------------------------------------------
 
   toggle() {
-    if (!this.settings.consented) return; // the button opens the welcome page instead
+    if (!this.settings.consented) return;
     if (this.status === "blocked") {
-      resumeAudio(); // the click itself lets the page play sound again
+      resumeAudio();
       this.blockedClick ??= performance.now();
       return;
     }
@@ -149,6 +187,18 @@ export class Session {
     resumeAudio();
     this.on = true;
     this.failure = null;
+    // Reuse already-separated cached chunks for the same source so re-enabling is instant!
+    if (this.graph && (this.streamId || this.directUrl || this.directBuffer) && this.chunks.size) {
+      this.asleep = false;
+      this.idleSince = null;
+      this.holdStarted = performance.now();
+      this.silenceOriginal(true, { smooth: true });
+      this.applyVolume({ smooth: true });
+      this.attach({ keepChecked: true });
+      this.resync();
+      this.tick();
+      return;
+    }
     this.startSource();
     this.tick();
   }
@@ -156,9 +206,12 @@ export class Session {
   turnOff() {
     this.on = false;
     this.failure = null;
-    this.stopProcessing();
-    if (this.graph) this.graph.original.gain.value = 1;
-    this.intent.release(); // resumes playback if the user wanted it
+    // Seamless 40 ms crossfade back to original audio while preserving cached separated chunks.
+    this.detach();
+    this.stopAll({ fadeSeconds: CROSSFADE_SECONDS });
+    this.requested = null;
+    this.silenceOriginal(false, { smooth: true });
+    this.intent.release();
     this.update();
   }
 
@@ -172,16 +225,25 @@ export class Session {
     this.tick();
   }
 
-  // The user turned Musicless on, or off again (the welcome page, the popup).
   consentChanged() {
     this.failure = null;
     if (this.settings.consented) {
       if (this.on && this.sourceUrl) this.startSource();
     } else {
       this.stopProcessing();
-      if (this.graph) this.graph.original.gain.value = 1;
+      this.silenceOriginal(false);
       this.intent.release();
     }
+    this.tick();
+  }
+
+  // Called when the user switches model, mode (music-only vs voices-only),
+  // WebGPU, or short-window settings in the popup.
+  pipelineSettingsChanged() {
+    this.grid = gridFor(this.settings.model, { windowFrames: this.settings.windowFrames });
+    if (!this.on || !this.settings.consented || !this.sourceUrl) return;
+    this.failure = null;
+    this.startSource();
     this.tick();
   }
 
@@ -192,26 +254,24 @@ export class Session {
     for (const [type, handler] of this.listeners) this.video.removeEventListener(type, handler);
     this.capture.unwatch(this);
     this.stopProcessing();
-    if (this.graph) this.graph.original.gain.value = 1;
+    this.silenceOriginal(false);
     this.intent.dispose({ restore: true });
   }
 
   // ---- sources ----------------------------------------------------------------
 
-  // Follow the element's current Media Source: a new one is a new video or an ad.
   checkSource() {
     if (this.disposed) return;
     const url = sourceOf(this.video);
     if (url !== this.sourceUrl) {
       this.stopProcessing();
       this.sourceUrl = url;
-      this.failure = null; // a failure belonged to the previous source
+      this.failure = null;
       this.stats.firstAudioMs = null;
-      // Player choices belong to one video; each new source uses the default.
       if (url) this.on = this.settings.autoStart;
       if (this.on && url) this.startSource();
-      else if (this.graph && !this.on) this.graph.original.gain.value = 1;
-    } else if (this.on && !this.failure && !this.streamId && url) {
+      else if (this.graph && !this.on) this.silenceOriginal(false);
+    } else if (this.on && !this.failure && !this.streamId && !this.directUrl && url) {
       this.streamId = this.capture.streamFor(url);
       if (this.streamId) this.unknownSince = null;
     }
@@ -220,37 +280,54 @@ export class Session {
 
   startSource() {
     this.stopProcessing();
-    this.holdStarted = performance.now(); // a hold carried over from before gets a fresh deadline
+    this.grid = gridFor(this.settings.model, { windowFrames: this.settings.windowFrames });
+    this.holdStarted = performance.now();
     this.blockedClick = null;
     this.engineLosses = 0;
     const url = this.sourceUrl;
     this.stats.started = performance.now();
-    if (!url || !this.settings.consented) return; // nothing loaded yet, or nothing may be read yet
-    if (!url.startsWith("blob:")) {
-      // A plain file or a media object: nothing was captured, and routing a
-      // cross-origin file through Web Audio could silence it for good. Hold it instead.
-      this.fail("source");
+    if (!url || !this.settings.consented) return;
+
+    if (url.startsWith("blob:") || url.startsWith("srcobj:")) {
+      try {
+        this.graph = routeElement(this.video);
+      } catch (error) {
+        this.fail("audio", error.message);
+        return;
+      }
+      this.silenceOriginal(true);
+      this.applyVolume();
+      this.streamId = this.capture.streamFor(url);
+      this.unknownSince = this.streamId ? null : performance.now();
       return;
     }
-    try {
-      this.graph = routeElement(this.video);
-    } catch (error) {
-      this.fail("audio", error.message);
+
+    if (isHttpUrl(url)) {
+      try {
+        this.graph = routeDirectElement(this.video);
+      } catch (error) {
+        this.fail("audio", error.message);
+        return;
+      }
+      this.directUrl = url;
+      this.silenceOriginal(true);
+      this.applyVolume();
       return;
     }
-    this.graph.original.gain.value = 0;
-    this.applyVolume();
-    this.streamId = this.capture.streamFor(url);
-    this.unknownSince = this.streamId ? null : performance.now();
+
+    const objType = this.video.srcObject?.constructor?.name ?? "none";
+    this.fail("source", `src=${url.slice(0, 60)} srcObj=${objType}`);
   }
 
-  // Stop separating (the stream, scheduled audio and chunks); keeps on/off and routing.
   stopProcessing() {
     this.detach();
     this.stopAll();
     this.chunks.clear();
     this.requested = null;
     this.streamId = null;
+    this.directUrl = null;
+    this.directBuffer = null;
+    this.blobProbeStarted = false;
     this.unknownSince = null;
     this.idleSince = null;
     this.asleep = false;
@@ -262,17 +339,37 @@ export class Session {
     this.tick();
   }
 
-  // A new worker gets the captured audio again. Chunks kept from before (a
-  // sleep, a lost engine) are not played until it has checked that their audio
-  // is still the same.
-  attach() {
-    if (this.attached || !this.streamId) return;
+  attach({ keepChecked = false } = {}) {
+    if (this.attached || (!this.streamId && !this.directUrl && !this.directBuffer)) return;
     this.attached = true;
     this.idleSince = null;
-    this.requested = null; // forces a fresh request list
-    this.unchecked = new Set(this.chunks.keys());
-    this.workerId = this.engine.attach(this);
-    this.capture.subscribe(this.streamId, this);
+    this.requested = null;
+    this.unchecked = keepChecked ? new Set() : new Set(this.chunks.keys());
+    this.workerId = this.engine.attach(this, this.pipelineConfig(), this.directUrl, this.directBuffer);
+    if (this.streamId) this.capture.subscribe(this.streamId, this);
+  }
+
+  // Fallback for plain Blob/File object URLs (Discord, Telegram Web, WhatsApp, local players)
+  // that aren't backed by MediaSource.
+  probeBlobUrl(url) {
+    if (this.blobProbeStarted) return;
+    this.blobProbeStarted = true;
+    fetch(url).then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); }).then(
+      (buf) => {
+        if (this.disposed || this.sourceUrl !== url || this.streamId) return;
+        if (!buf.byteLength || buf.byteLength > 150 * 2 ** 20) {
+          this.fail("uncaptured", `blob size ${buf.byteLength}`);
+          return;
+        }
+        this.directBuffer = buf;
+        this.unknownSince = null;
+        this.tick();
+      },
+      () => {
+        if (this.disposed || this.sourceUrl !== url || this.streamId) return;
+        this.fail("uncaptured", `no MSE stream for ${url.slice(0, 60)}`);
+      },
+    );
   }
 
   detach() {
@@ -280,28 +377,21 @@ export class Session {
     this.attached = false;
     this.engine.detach(this.workerId);
     this.workerId = null;
-    this.capture.unsubscribe(this.streamId);
+    if (this.streamId) this.capture.unsubscribe(this.streamId);
   }
 
-  // One message per entry: a single cross-process message transferring many
-  // buffers (a replay can hold ~170) can hang the page in Chrome.
   onEntries(streamId, entries, replay) {
     if (!this.attached || streamId !== this.streamId) return;
     if (replay?.missed) {
-      // Its audio went by before Musicless was turned on: only a reload can read it.
       this.fail("missed");
       return;
     }
     for (const entry of entries) {
       this.engine.post({ type: "entries", streamId: this.workerId, entries: [entry] }, entry.bytes ? [entry.bytes.buffer] : []);
     }
-    if (replay) this.engine.post({ type: "replayed", streamId: this.workerId }); // now it can check what it was told the page has
+    if (replay) this.engine.post({ type: "replayed", streamId: this.workerId });
   }
 
-  // The player closed this Media Source. A new one usually follows with a new
-  // URL (checkSource); if the element keeps this URL, a stream that reopens
-  // under it is attached (it may be there already: one that reopened while
-  // this session slept), and without one the session fails closed.
   onCaptureClosed(streamId) {
     if (streamId !== this.streamId) return;
     this.stopProcessing();
@@ -317,14 +407,13 @@ export class Session {
       for (const k of message.chunks) this.unchecked.delete(k);
       this.tick();
     } else if (message.type === "changed") {
-      // Their audio changed (the player switched audio tracks, say): they are
-      // made again, and the video holds rather than play the old voice meanwhile.
       for (const k of message.chunks) this.chunks.delete(k);
-      if (message.chunks.some((k) => this.sources.has(k))) this.stopAll(); // not a moment more of the old audio
+      if (message.chunks.some((k) => this.sources.has(k))) this.stopAll();
       this.requested = null;
       this.tick();
     } else if (message.type === "unsupported") {
-      this.fail(message.reason === "protected" ? "protected" : "codec", message.message);
+      const reason = message.reason === "protected" ? "protected" : message.reason === "source" ? "source" : "codec";
+      this.fail(reason, message.message);
     } else if (message.type === "error") {
       this.fail("error", message.message);
     } else if (message.type === "stats") {
@@ -332,23 +421,48 @@ export class Session {
     }
   }
 
-  // The engine's worker is gone (its frame was removed, it crashed, or the
-  // model failed): attach to a new one once, then fail closed.
   onEngineLost() {
     if (!this.attached) return;
     this.attached = false;
     this.workerId = null;
-    this.capture.unsubscribe(this.streamId); // subscribing again replays the audio to the new worker
+    if (this.streamId) this.capture.unsubscribe(this.streamId);
     if (++this.engineLosses > 1) this.fail("engine");
     else this.tick();
+  }
+
+  saveDiagnostics(extra = {}) {
+    try {
+      chrome.storage.local.set({
+        lastDiagnostics: {
+          at: new Date().toISOString(),
+          page: location.href,
+          ...this.pipelineConfig(),
+          provider: this.engine.model?.provider ?? null,
+          status: this.status,
+          ...extra,
+        },
+      });
+    } catch {
+      // Ignore storage errors if extension reloaded.
+    }
   }
 
   fail(reason, detail) {
     if (!this.on || !this.settings.consented || this.failure || this.disposed) return;
     this.failure = createFailure(reason, detail);
+    this.failure.diagnostics = [
+      `reason=${reason}`,
+      `model=${this.settings.model}`,
+      `mode=${this.settings.mode}`,
+      `provider=${this.engine.model?.provider ?? "none"}`,
+      `window=${this.grid.frames}f`,
+      detail ? `detail=${detail}` : null,
+      `page=${location.href}`,
+    ].filter(Boolean).join(" | ");
+    this.saveDiagnostics({ error: this.failure.diagnostics });
     this.stopProcessing();
-    if (this.graph) this.graph.original.gain.value = 0;
-    this.intent.hold(); // keep the music from playing until the user decides
+    this.silenceOriginal(true);
+    this.intent.hold();
     this.trace({ e: "fail", reason, detail });
     this.update();
   }
@@ -360,20 +474,39 @@ export class Session {
     const buffer = ctx.createBuffer(2, message.left.length, RATE);
     buffer.copyToChannel(message.left, 0);
     buffer.copyToChannel(message.right, 1);
-    this.chunks.set(message.k, { buffer, validFrom: message.validFrom, cut: message.cut, print: message.print });
+    this.chunks.set(message.k, { buffer, validFrom: message.validFrom, cut: message.cut, print: message.print, musicMap: message.musicMap ?? null });
     this.unchecked.delete(message.k);
     this.stats.made++;
+    if (message.timing) {
+      this.saveDiagnostics({
+        error: null,
+        provider: message.timing.provider ?? this.engine.model?.provider ?? null,
+        lastChunkMs: Math.round(message.timing.total),
+        modelMs: Math.round(message.timing.model),
+      });
+    }
     if (DEBUG) {
       this.stats.timings.push({ k: message.k, ...message.timing });
       if (this.stats.timings.length > 40) this.stats.timings.shift();
     }
-    if (this.sources.has(message.k)) this.resync(); // a new version of what is playing
+    if (this.sources.has(message.k)) this.resync();
     else if (this.anchor) this.schedule(message.k);
     this.tick();
   }
 
-  applyVolume() {
-    if (this.graph) this.graph.output.gain.value = this.video.muted ? 0 : this.video.volume;
+  applyVolume({ smooth = false } = {}) {
+    if (!this.graph) return;
+    const muted = this.graph.directMute ? this.userMuted : this.video.muted;
+    const target = muted ? 0 : this.video.volume;
+    const gain = this.graph.output.gain;
+    if (smooth) {
+      const now = this.graph.ctx.currentTime;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(gain.value, now);
+      gain.linearRampToValueAtTime(target, now + CROSSFADE_SECONDS);
+    } else {
+      gain.value = target;
+    }
   }
 
   trace(event) {
@@ -382,28 +515,33 @@ export class Session {
     if (this.events.length > 120) this.events.shift();
   }
 
-  // Stop everything scheduled, with a few milliseconds of fade instead of a click.
-  stopAll() {
+  stopAll({ fadeSeconds = FADE_SECONDS } = {}) {
     if (this.sources.size) {
       this.trace({ e: "stop", n: this.sources.size });
       const now = this.graph.ctx.currentTime;
       const bus = this.bus;
-      bus.gain.setTargetAtTime(0, now, FADE_SECONDS);
+      if (fadeSeconds > FADE_SECONDS) {
+        bus.gain.cancelScheduledValues(now);
+        bus.gain.setValueAtTime(bus.gain.value, now);
+        bus.gain.linearRampToValueAtTime(0, now + fadeSeconds);
+      } else {
+        bus.gain.setTargetAtTime(0, now, fadeSeconds);
+      }
+      const stopAt = now + (fadeSeconds > FADE_SECONDS ? fadeSeconds + 0.01 : 8 * fadeSeconds);
       for (const source of this.sources.values()) {
         try {
-          source.stop(now + 8 * FADE_SECONDS);
+          source.stop(stopAt);
         } catch {
           // already stopped
         }
       }
-      setTimeout(() => bus.disconnect(), 200);
+      setTimeout(() => bus.disconnect(), Math.max(200, Math.round(fadeSeconds * 1000) + 100));
       this.bus = null;
     }
     this.sources.clear();
     this.anchor = null;
   }
 
-  // The playhead last moved now: a resumed video is not still "stalled".
   noteClock() {
     this.lastClock = this.video.currentTime;
     this.lastClockChange = performance.now();
@@ -418,34 +556,32 @@ export class Session {
     this.recentDrift = [];
     this.trace({ e: "resync", rate: video.playbackRate });
     this.anchor = { ctx: this.graph.ctx.currentTime, media: video.currentTime, rate: video.playbackRate };
-    const k = chunkIndex(video.currentTime);
-    // Inside a crossfade the previous chunk's tail is still audible.
-    for (let i = chunkIndex(Math.max(0, video.currentTime - OVERLAP_SECONDS)); i <= k + 2; i++) this.schedule(i);
+    const k = chunkIndex(video.currentTime, this.grid);
+    for (let i = chunkIndex(Math.max(0, video.currentTime - this.overlapSeconds()), this.grid); i <= k + 2; i++) {
+      this.schedule(i);
+    }
   }
 
   schedule(k) {
     const chunk = this.chunks.get(k);
     if (!chunk || this.unchecked.has(k) || this.sources.has(k) || !this.anchor) return;
-    // Only chunks around the playhead; later ones are scheduled as playback nears them.
     const time = this.video.currentTime;
-    if (k < chunkIndex(Math.max(0, time - OVERLAP_SECONDS)) || k > chunkIndex(time) + 2) return;
+    if (k < chunkIndex(Math.max(0, time - this.overlapSeconds()), this.grid) || k > chunkIndex(time, this.grid) + 2) return;
     const { rate } = this.anchor;
-    // Like the page's own audio, keep the voice's pitch when sped up or slowed down.
     const stretched = rate !== 1 && this.video.preservesPitch !== false;
     const ctx = this.graph.ctx;
     const now = ctx.currentTime + 0.01;
-    // Before validFrom the chunk holds no captured audio: it starts there.
-    const lead = Math.max(0, chunk.validFrom - chunkStart(k)) / rate;
-    let when = this.anchor.ctx + (chunkStart(k) - this.anchor.media) / rate + lead;
-    let offset = lead * rate; // seconds into the chunk
+    const startSec = chunkStart(k, this.grid);
+    const lead = Math.max(0, chunk.validFrom - startSec) / rate;
+    let when = this.anchor.ctx + (startSec - this.anchor.media) / rate + lead;
+    let offset = lead * rate;
     if (when < now) {
       offset += (now - when) * rate;
       when = now;
     }
     if (offset >= chunk.buffer.duration) return;
-    if (stretched && when > now + STRETCH_AHEAD) return; // made when playback nears it (tick)
+    if (stretched && when > now + STRETCH_AHEAD) return;
     if (!this.bus) {
-      // Each playback run fades in, so re-anchoring crossfades instead of cutting.
       this.bus = ctx.createGain();
       this.bus.gain.setValueAtTime(0, when);
       this.bus.gain.linearRampToValueAtTime(1, when + 0.01);
@@ -453,7 +589,6 @@ export class Session {
     }
     let source;
     if (stretched) {
-      // Made from where playback is, a slice at a time: the first slices now.
       try {
         source = new StretchedPlayback(chunk.buffer, offset, rate, when, this.bus);
         source.fill(now + STRETCH_FIRST);
@@ -476,7 +611,6 @@ export class Session {
     if (DEBUG && this.stats.firstAudioMs === null) this.stats.firstAudioMs = performance.now() - this.stats.started;
   }
 
-  // Make time-stretched audio up to STRETCH_AHEAD past the context's clock.
   fillStretched() {
     try {
       for (const source of this.sources.values()) source.fill?.(this.graph.ctx.currentTime + STRETCH_AHEAD);
@@ -497,7 +631,6 @@ export class Session {
     this.sources.delete(k);
   }
 
-  // Whether chunk k has audio from `time` on (one made after a seek starts late).
   covers(k, time) {
     const chunk = this.chunks.get(k);
     return !!chunk && chunk.validFrom <= time + 0.05;
@@ -518,14 +651,41 @@ export class Session {
 
   bufferedAhead() {
     const time = this.video.currentTime;
-    let k = chunkIndex(time);
+    let k = chunkIndex(time, this.grid);
     if (!this.playable(k, time)) return 0;
-    while (this.playable(k + 1, chunkStart(k + 1))) k++;
-    return chunkStart(k + 1) - time;
+    while (this.playable(k + 1, chunkStart(k + 1, this.grid))) k++;
+    return chunkStart(k + 1, this.grid) - time;
+  }
+
+  updateMusicIndicator() {
+    const video = this.video;
+    if (video.paused || video.ended || !this.chunks.size) {
+      this.musicDetected = false;
+      this.musicSeenAt = 0;
+      return;
+    }
+    const time = video.currentTime;
+    const k = chunkIndex(time, this.grid);
+    const chunk = this.chunks.get(k);
+    if (!chunk?.musicMap) {
+      this.musicDetected = false;
+      return;
+    }
+    const slice = Math.floor((time - chunkStart(k, this.grid)) / 0.5);
+    const now = performance.now();
+    if (slice >= 0 && slice < chunk.musicMap.length && chunk.musicMap[slice] === 1) {
+      this.musicSeenAt = now;
+      this.musicDetected = true;
+    } else if (this.musicSeenAt && now - this.musicSeenAt < 1500) {
+      this.musicDetected = true;
+    } else {
+      this.musicDetected = false;
+    }
   }
 
   tick() {
     if (this.disposed) return;
+    this.updateMusicIndicator();
     if (this.on && this.settings.consented && !this.failure && !chrome.runtime?.id) this.fail("updated");
     if (!this.on || !this.settings.consented || this.failure) {
       if ((!this.on || !this.settings.consented) && this.intent.held) this.intent.release();
@@ -533,17 +693,18 @@ export class Session {
       return;
     }
     const video = this.video;
-    // Work only while the video can be heard; a paused one is prepared ahead of play.
-    const audible = !video.muted && video.volume > 0;
-    if (!this.streamId) {
-      // No source at all (between videos): nothing can play, so nothing to hold.
-      // A source whose audio is not (or no longer) captured is held meanwhile.
+    const isMuted = this.graph?.directMute ? this.userMuted : video.muted;
+    const audible = !isMuted && video.volume > 0;
+    if (!this.streamId && !this.directUrl && !this.directBuffer) {
       if (!this.sourceUrl) {
         if (this.intent.held) this.intent.release();
       } else if (this.intent.wantsPlay && !video.ended && audible && (video.readyState >= 3 || this.intent.held)) {
         this.hold();
       }
-      if (this.unknownSince && performance.now() - this.unknownSince > UNKNOWN_SOURCE_MS) this.fail("uncaptured");
+      if (this.unknownSince && performance.now() - this.unknownSince > UNKNOWN_SOURCE_MS) {
+        if (this.sourceUrl?.startsWith("blob:") && !this.blobProbeStarted) this.probeBlobUrl(this.sourceUrl);
+        else if (!this.blobProbeStarted) this.fail("uncaptured", `no stream for ${this.sourceUrl?.slice(0, 60)}`);
+      }
       this.update();
       return;
     }
@@ -569,23 +730,20 @@ export class Session {
 
     if (DEBUG && ++this.ticks % 8 === 0) this.engine.post({ type: "stats", streamId: this.workerId });
     const time = video.currentTime;
-    const k = chunkIndex(time);
-    const last = Number.isFinite(video.duration) ? chunkIndex(Math.max(0, video.duration - 0.001)) : Infinity;
+    const k = chunkIndex(time, this.grid);
+    const last = Number.isFinite(video.duration) ? chunkIndex(Math.max(0, video.duration - 0.001), this.grid) : Infinity;
 
-    // A chunk made after a seek may start late (from where that playhead was):
-    // going back before that, or coming to it from an earlier chunk, needs a redo.
     const forget = [];
     for (const i of this.chunks.keys()) {
-      if (i < k - BEHIND || i > k + AHEAD + 1 || (i >= k && !this.covers(i, i === k ? time : chunkStart(i)))) {
+      if (i < k - BEHIND || i > k + AHEAD + 1 || (i >= k && !this.covers(i, i === k ? time : chunkStart(i, this.grid)))) {
         this.chunks.delete(i);
         forget.push(i);
-        this.unschedule(i); // not heard yet: it starts later than now
+        this.unschedule(i);
       }
     }
-    // Ask for the current chunk first (from the playhead), then the ones ahead.
     const want = [];
     for (let i = k; i <= Math.min(k + AHEAD, last); i++) {
-      if (!this.chunks.has(i)) want.push({ k: i, from: i === k ? Math.max(0, time - 0.25) : chunkStart(i) });
+      if (!this.chunks.has(i)) want.push({ k: i, from: i === k ? Math.max(0, time - 0.25) : chunkStart(i, this.grid) });
     }
     const playing = this.intent.wantsPlay && !video.ended;
     const key = want.map((w) => w.k).join();
@@ -597,35 +755,26 @@ export class Session {
       this.engine.post({ type: "want", streamId: this.workerId, chunks: want, forget, have, duration: video.duration, playing, position: time });
     }
 
-    // Hold the video rather than play music while the audio it needs is missing,
-    // or while the browser keeps the audio from playing (until a click).
-    // A held video waits for a few seconds of audio, not to be held again at once.
     const blocked = this.graph.ctx.state !== "running";
-    // Still no sound after the user's click (an audio device that stays gone,
-    // a browser that refuses): fail closed, so the panel offers a way out.
     if (!blocked) this.blockedClick = null;
     else if (this.blockedClick !== null && performance.now() - this.blockedClick > AUDIO_START_MS) {
       this.fail("audio", "the sound did not start after a click");
       return;
     }
-    const lead = this.intent.held ? 3 : 0.5;
+    const lead = this.intent.held ? Math.min(3, this.grid.chunkSeconds * 0.5) : 0.5;
     const needed = !blocked && this.playable(k, time) &&
-      (k >= last || time < chunkStart(k + 1) - lead || this.playable(k + 1, chunkStart(k + 1)));
+      (k >= last || time < chunkStart(k + 1, this.grid) - lead || this.playable(k + 1, chunkStart(k + 1, this.grid)));
     if (needed || !playing || !audible) {
       if (this.intent.held) this.intent.release();
     } else if (video.readyState >= 3 || this.intent.held || blocked) {
-      // A video still buffering is left to the site until it could play.
       this.hold();
     }
-    if (blocked) this.holdStarted = performance.now(); // waiting for the user, not for Musicless
+    if (blocked) this.holdStarted = performance.now();
     if (this.intent.held && performance.now() - this.holdStarted > HOLD_LIMIT_MS) {
       this.fail("slow");
       return;
     }
 
-    // A video can stall without pausing (network, or the site's own buffering):
-    // its clock stops, so our audio must stop too until it moves again. And
-    // whatever events did or did not fire, a paused or empty video gets no audio.
     const now = performance.now();
     if (video.currentTime !== this.lastClock) this.noteClock();
     if (this.sources.size && (video.paused || video.readyState < 2)) this.stopAll();
@@ -636,9 +785,6 @@ export class Session {
     } else if (!video.paused && !video.seeking) {
       if (!this.anchor) this.resync();
       else {
-        // The drift first: the page holds video.currentTime still within a
-        // task while the audio clock moves on, so time spent making audio
-        // before reading both would look like drift.
         const expected = this.anchor.media + (this.graph.ctx.currentTime - this.anchor.ctx) * this.anchor.rate;
         const drift = video.currentTime - expected;
         if (DEBUG) {
@@ -646,12 +792,10 @@ export class Session {
           if (this.stats.drift.length > 80) this.stats.drift.shift();
         }
         this.driftStrikes = Math.abs(drift) > DRIFT_LIMIT ? (this.driftStrikes ?? 0) + 1 : 0;
-        // A steady small offset (e.g. an anchor taken just before the audio
-        // device restarted) is corrected too; single jitter spikes are not.
         this.recentDrift = [...(this.recentDrift ?? []), drift].slice(-DRIFT_SAMPLES);
         const steady = this.recentDrift.length === DRIFT_SAMPLES &&
           (this.recentDrift.every((d) => d > DRIFT_STEADY) || this.recentDrift.every((d) => d < -DRIFT_STEADY)) &&
-          !(performance.now() - (this.steadyAt ?? -Infinity) < 20000); // not again if it did not help
+          !(performance.now() - (this.steadyAt ?? -Infinity) < 20000);
         if (this.driftStrikes >= 2 || steady) {
           this.driftStrikes = 0;
           if (steady) this.steadyAt = performance.now();
@@ -673,8 +817,9 @@ export class Session {
     if (!this.on) return "off";
     if (this.failure) return "failed";
     const ctx = this.graph?.ctx;
-    const { ended, muted, volume } = this.video;
-    if (ctx && ctx.state !== "running" && this.intent.wantsPlay && !ended && !muted && volume > 0) return "blocked";
+    const isMuted = this.graph?.directMute ? this.userMuted : this.video.muted;
+    const { ended, volume } = this.video;
+    if (ctx && ctx.state !== "running" && this.intent.wantsPlay && !ended && !isMuted && volume > 0) return "blocked";
     if (this.intent.held) return this.stats.made ? "buffering" : "starting";
     return "on";
   }
@@ -694,6 +839,7 @@ export class Session {
       on: this.on,
       failure: this.failure,
       streamId: this.streamId,
+      directUrl: this.directUrl,
       attached: this.attached,
       currentTime: this.video.currentTime,
       ahead: this.bufferedAhead(),
@@ -701,9 +847,10 @@ export class Session {
       holding: this.intent.held,
       wantsPlay: this.intent.wantsPlay,
       context: this.graph?.ctx.state ?? null,
-      originalGain: this.graph?.original.gain.value ?? null,
+      originalGain: this.graph?.original?.gain.value ?? null,
       outputGain: this.graph?.output.gain.value ?? null,
       model: this.engine.model,
+      pipeline: this.pipelineConfig(),
       ...this.stats,
       timings: this.stats.timings.slice(-20),
       worker: this.workerStats ?? null,

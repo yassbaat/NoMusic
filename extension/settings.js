@@ -1,15 +1,59 @@
 // User settings, mirrored from chrome.storage.sync (the popup and the first-run
-// page write them): one mirror per extension context. Importing it does not
-// touch Chrome; loadSettings starts observation before reading, so a change
-// made during the read wins over the value read.
+// page write them): one mirror per extension context.
+export const SETTINGS_VERSION = 2;
+
+// Intuitive Easy-mode presets mapped to benchmark-verified pipeline settings.
+export const PRESETS = Object.freeze({
+  easy: Object.freeze({
+    preset: "easy",
+    mode: "music-only",
+    model: "bandsplit-hq",
+    ambientFloor: 2,
+    musicWeight: 1.0,
+    windowFrames: 256,
+    keepHighs: true,
+    webgpu: false,
+  }),
+  medium: Object.freeze({
+    preset: "medium",
+    mode: "music-only",
+    model: "bandsplit-hq",
+    ambientFloor: 0,
+    musicWeight: 1.5,
+    windowFrames: 256,
+    keepHighs: true,
+    webgpu: false,
+  }),
+  strict: Object.freeze({
+    preset: "strict",
+    mode: "voices-only",
+    model: "spleeter-int8",
+    ambientFloor: 0,
+    musicWeight: 2.0,
+    windowFrames: 256,
+    keepHighs: false,
+    webgpu: false,
+  }),
+});
+
 export const DEFAULTS = Object.freeze({
-  // Remove music from every video as soon as it starts. When off, the user
-  // clicks the Musicless button on a video to start.
   autoStart: true,
-  // The user turned Musicless on after reading what it does (the first-run page
-  // or the popup). Until then, and on each page until this is known there, it
-  // keeps no audio: capture.js keeps only format headers.
   consented: false,
+  settingsVersion: SETTINGS_VERSION,
+  uiMode: "easy", // "easy" | "advanced"
+  preset: "medium", // "easy" | "medium" | "strict"
+  mode: "music-only",
+  model: "bandsplit-hq",
+  webgpu: false,
+  windowFrames: 256,
+  musicWeight: 1.5,
+  ambientFloor: 0,
+  keepHighs: true,
+});
+
+export const RECOMMENDED_PIPELINE = Object.freeze({
+  ...PRESETS.medium,
+  settingsVersion: SETTINGS_VERSION,
 });
 
 export const settings = { ...DEFAULTS };
@@ -30,15 +74,17 @@ export function loadSettings() {
           if (duringRead) duringRead[key] = value;
           changed = true;
         }
-        // Changes made during the first read reach listeners through its result.
         if (changed && !duringRead) for (const listener of listeners) listener(settings);
       });
-      const stored = await chrome.storage.sync.get(DEFAULTS);
+      const stored = await chrome.storage.sync.get({ ...DEFAULTS, settingsVersion: 0 });
+      if ((stored.settingsVersion ?? 0) < SETTINGS_VERSION) {
+        Object.assign(stored, RECOMMENDED_PIPELINE);
+        chrome.storage.sync.set(RECOMMENDED_PIPELINE).catch(() => {});
+      }
       for (const key of Object.keys(DEFAULTS)) settings[key] = stored[key] ?? DEFAULTS[key];
       Object.assign(settings, duringRead);
     } catch {
-      // An updated/removed extension may lose storage access. Keep known values,
-      // or the defaults (no consent) if nothing has been read.
+      // An updated/removed extension may lose storage access.
     } finally {
       duringRead = null;
     }

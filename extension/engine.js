@@ -81,11 +81,18 @@ export class Engine {
   }
 
   // Returns the stream id for the session's messages to the worker.
-  attach(session) {
+  attach(session, config = {}, directUrl = null, directBuffer = null) {
     if (!this.sessions.size) this.heard = performance.now(); // it is watched again from now on
     const streamId = ++this.ids;
     this.sessions.set(streamId, session);
-    this.post({ type: "stream", streamId });
+    if (directBuffer) {
+      const copy = directBuffer.slice(0);
+      this.post({ type: "stream-buffer", streamId, buffer: copy, config }, [copy]);
+    } else if (directUrl) {
+      this.post({ type: "stream-url", streamId, url: directUrl, config });
+    } else {
+      this.post({ type: "stream", streamId, config });
+    }
     return streamId;
   }
 

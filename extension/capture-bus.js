@@ -107,7 +107,7 @@ export class CaptureBus {
     if (!isId(data.streamId)) return;
     switch (data.type) {
       case "stream":
-        if (typeof data.url === "string" && data.url.startsWith("blob:") && data.url.length <= 2048) {
+        if (typeof data.url === "string" && (data.url.startsWith("blob:") || data.url.startsWith("srcobj:")) && data.url.length <= 2048) {
           this.urls.delete(data.url);
           this.urls.set(data.url, data.streamId);
           if (this.urls.size > MAX_URLS) this.urls.delete(this.urls.keys().next().value);

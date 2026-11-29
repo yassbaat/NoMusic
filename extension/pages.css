@@ -228,6 +228,184 @@ h1:focus-visible {
 /* Keep helper text below the setting row, outside its hover background. */
 .popup #settings .hint { margin: 0; padding: 0 var(--gutter) 12px; }
 .popup #oneVideo { white-space: pre-line; }
+.popup .mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 0 var(--gutter) 12px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--hover);
+  border: 1px solid var(--divider);
+}
+.popup .mode-tab {
+  min-height: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.popup .mode-tab:hover { color: var(--text); }
+.popup .mode-tab[aria-selected="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.popup .easy-panel {
+  padding: 0 var(--gutter) 14px;
+}
+.popup .preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.popup .preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--divider);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.popup .preset-card:hover { background: var(--hover); }
+.popup .preset-card--active {
+  border-color: var(--accent);
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.popup .preset-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.popup .preset-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.popup .preset-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--hover);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.popup .preset-tag--rec {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.popup .preset-desc {
+  font-size: 12px;
+  line-height: 16.5px;
+  color: var(--muted);
+}
+.popup .setting-group {
+  border-top: 1px solid var(--divider);
+  padding-top: 10px;
+}
+.popup .setting-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px var(--gutter) 6px;
+}
+.popup .setting-label {
+  font-weight: 500;
+  color: var(--text);
+}
+.popup .select {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.popup .select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.popup .setting--compact {
+  min-height: 40px;
+  padding: 8px var(--gutter);
+  border-top: 1px solid var(--divider);
+}
+.popup .setting-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.popup .setting-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--muted);
+}
+.popup .slider {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.popup .slider-hint {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--muted);
+}
+.popup .diagnostics-box {
+  border-top: 1px solid var(--divider);
+  padding: 10px var(--gutter) 12px;
+}
+.popup .diagnostics-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.popup .copy-btn {
+  padding: 3px 10px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.popup .copy-btn:hover { background: var(--hover); }
+.popup .diagnostics-text {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 15px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+}
+.popup .diagnostics-text--error { color: #d93025; }
 .popup .hint .glyph { background: var(--muted); }
 @media (forced-colors: active) {
   .glyph, .popup .hint .glyph { forced-color-adjust: none; background: CanvasText; }

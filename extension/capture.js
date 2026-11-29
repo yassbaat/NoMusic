@@ -26,7 +26,7 @@
   window.__musiclessCapture = true;
 
   const NS = "musicless";
-  const AUDIO_CODECS = /mp4a|opus/i;
+  const AUDIO_CODECS = /audio|mp4a|opus|vorbis|flac|mpeg|mp3|aac/i;
   const STREAM_LIMIT = 16 * 2 ** 20; // ~14 minutes of YouTube audio
   const TOTAL_LIMIT = 48 * 2 ** 20; // across all streams on the page
   const MAX_ENTRIES = 10000; // per stream; a player's stay far below
@@ -309,6 +309,43 @@
     return url;
   };
 
+  // Force players like Facebook/Instagram (Meta OzPlayer) that prefer DedicatedWorker
+  // MediaSourceHandle to fall back to main-thread MediaSource, which we can intercept.
+  if (typeof MediaSource !== "undefined" && "canConstructInDedicatedWorker" in MediaSource) {
+    safely(() => {
+      Object.defineProperty(MediaSource, "canConstructInDedicatedWorker", {
+        get: () => false,
+        configurable: true,
+      });
+    });
+  }
+
+  // Sites like Facebook/Instagram attach MediaSource via `video.srcObject = ms`
+  // instead of `URL.createObjectURL(ms)`. Map those to a synthetic `srcobj:<id>` URL.
+  const srcObjDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "srcObject");
+  if (srcObjDesc?.set) {
+    Object.defineProperty(HTMLMediaElement.prototype, "srcObject", {
+      ...srcObjDesc,
+      set(value) {
+        srcObjDesc.set.call(this, value);
+        safely(() => {
+          const isMs = typeof MediaSource !== "undefined" && value instanceof MediaSource;
+          const isManaged = typeof ManagedMediaSource !== "undefined" && value instanceof ManagedMediaSource;
+          if (isMs || isManaged) {
+            const id = streamFor(value);
+            const url = `srcobj:${id}`;
+            urls.set(value, url);
+            streams.get(id).url = url;
+            this.dataset.musiclessSrcObj = url;
+            post(describe(id));
+          } else if (this.dataset?.musiclessSrcObj) {
+            delete this.dataset.musiclessSrcObj;
+          }
+        });
+      },
+    });
+  }
+
   const msProto = MediaSource.prototype;
   const nativeAdd = msProto.addSourceBuffer;
   msProto.addSourceBuffer = function (mime) {
@@ -419,7 +456,7 @@
       consented = false;
       for (const stream of streams.values()) dropMedia(stream);
     }
-    const video = [...document.querySelectorAll("video")].find(silenced);
+    const video = [...document.querySelectorAll("video, audio")].find(silenced);
     if (!video) return;
     quiet = null;
     // As reloadPage (navigation.js): a YouTube watch page keeps its position.

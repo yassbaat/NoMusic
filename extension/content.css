@@ -63,7 +63,8 @@ iframe.musicless-engine {
 /* The note plain while the music plays, struck through while Musicless removes
    it, as YouTube draws its mute button. */
 .musicless-btn .musicless-glyph-plain,
-.musicless-btn .musicless-glyph-dot { display: none; }
+.musicless-btn .musicless-glyph-dot,
+.musicless-btn .musicless-glyph-music-dot { display: none; }
 .musicless-btn .musicless-glyph-struck { display: inline; }
 /* Off, before the first run and after a failure, the music is not removed:
    the plain note. Before the first run and after a failure Musicless also waits
@@ -72,24 +73,63 @@ iframe.musicless-engine {
 .musicless-btn:is([data-state="idle"], [data-state="setup"], [data-state="error"]) .musicless-glyph-plain { display: inline; }
 .musicless-btn:is([data-state="idle"], [data-state="setup"], [data-state="error"]) .musicless-glyph-struck { display: none; }
 .musicless-btn:is([data-state="setup"], [data-state="error"]) .musicless-glyph-dot { display: inline; fill: #ff0033; }
+/* Small continuously pulsing dot on top of the icon whenever clear music is detected. */
+.musicless-btn .musicless-music-dot {
+  display: none;
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3ea6ff;
+  box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.7);
+  pointer-events: none;
+}
+.musicless-btn[data-place="ytp"] .musicless-music-dot {
+  top: 9px;
+  right: 9px;
+}
+.musicless-btn[data-place="top"] .musicless-music-dot {
+  top: 10px;
+  right: 10px;
+}
+.musicless-btn[data-music="true"]:not([data-state="setup"]):not([data-state="error"]) .musicless-music-dot {
+  display: block;
+  animation: musicless-dot-breathe 1.3s ease-in-out infinite;
+}
+.musicless-btn[data-music="true"]:not([data-state="setup"]):not([data-state="error"]) .musicless-music-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid #3ea6ff;
+  animation: musicless-dot-ring 1.3s ease-out infinite;
+}
+@keyframes musicless-dot-breathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.7; transform: scale(0.82); }
+}
+@keyframes musicless-dot-ring {
+  0% { opacity: 0.9; transform: scale(0.7); }
+  100% { opacity: 0; transform: scale(2.1); }
+}
 
-/* Where the player has no row of buttons: the bare glyph in its top corner
-   (button.js sets the side), with the soft shadow YouTube gives its overlay
-   icons, shown and hidden with the player's controls. */
+/* Where the player has no row of buttons (e.g. YouTube thumbnail hover previews):
+   top-left (top-right in RTL) so it never overlaps YouTube's top-right Mute & CC icons. */
 .musicless-btn[data-place="corner"] {
   position: absolute;
   top: 8px;
   z-index: 2147483600;
   display: grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
+  background: rgba(0, 0, 0, 0.45);
   filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9)) drop-shadow(0 0 3px rgba(0, 0, 0, 0.5));
   transition: opacity 100ms linear;
 }
-/* In YouTube's players, below their own top-corner buttons. */
-.html5-video-player .musicless-btn[data-place="corner"] { top: 64px; }
 /* Hidden with the controls, it is not a target either: a click there goes to
    the video, as on the rest of the picture. */
 .ytp-autohide .musicless-btn[data-place="corner"]:not(:focus-visible) {
@@ -275,6 +315,22 @@ shorts-video > .musicless-notice[data-kind="action"] .musicless-notice__text { p
   overflow-wrap: anywhere;
 }
 .musicless-dialog__message:empty { display: none; }
+.musicless-dialog__diag {
+  margin: 0 0 14px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  color: rgba(255, 255, 255, 0.85);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: all;
+  max-height: 90px;
+  overflow: auto;
+}
 .musicless-dialog__title:has(+ .musicless-dialog__message:empty) { margin-bottom: 20px; }
 /* Arabic letters are smaller than Latin ones at the same size: one step up,
    in the same boxes. */

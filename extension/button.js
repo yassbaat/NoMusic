@@ -73,7 +73,8 @@ function glyph() {
     svg("g", { class: "musicless-glyph-struck" },
       note({ mask: `url(#${cut})` }),
       svg("path", { d: STRIKE, stroke: "currentColor", "stroke-width": STRIKE_WIDTH, "stroke-linecap": "round", fill: "none" })),
-    svg("circle", { class: "musicless-glyph-dot", ...DOT }));
+    svg("circle", { class: "musicless-glyph-dot", ...DOT }),
+    svg("circle", { class: "musicless-glyph-music-dot", cx: 19, cy: 5, r: 3 }));
 }
 
 // Only the user's own clicks operate Musicless, never ones the page dispatches.
@@ -132,8 +133,9 @@ function placement(host) {
     const captions = [...top.children].find((child) => child.querySelector?.("[class*='ClosedCaptioning']"));
     return { row: top, before: captions ?? top.firstElementChild, place: "top" };
   }
-  // The video may already have a box before even its player wrapper exists.
-  if (location.pathname === "/watch" || /^\/shorts(?:\/|$)/.test(location.pathname) || minimized(host)) return null;
+  // On YouTube watch/shorts pages, wait for YouTube's control bar to mount.
+  const isYouTube = /(^|\.)youtube(?:-nocookie)?\.com$/i.test(location.hostname);
+  if ((isYouTube && (location.pathname === "/watch" || /^\/shorts(?:\/|$)/.test(location.pathname))) || minimized(host)) return null;
   return { row: host, before: null, place: "corner" };
 }
 // The row's own child that holds `element`, else its first child: YouTube may
@@ -179,7 +181,8 @@ export class Button {
     this.marked = null; // [player, class]: YouTube's spinner shown for our wait, or hidden under the play button
     this.unseen = null; // YouTube's spinner, if it did not show when marked: ours is drawn instead
 
-    this.el = setLanguage(html("button", { type: "button", className: "musicless-btn" }, glyph()));
+    this.musicDot = html("span", { className: "musicless-music-dot", ariaHidden: "true" });
+    this.el = setLanguage(html("button", { type: "button", className: "musicless-btn" }, glyph(), this.musicDot));
     keepPointer(this.el);
     keepKeys(this.el);
     this.el.addEventListener("click", trusted(() => {
@@ -231,6 +234,8 @@ export class Button {
     const [state, tip, says] = STATES[status] ?? STATES.off;
     if (this.el.dataset.state !== state) this.el.dataset.state = state;
     if (this.el.dataset.musiclessStatus !== status) this.el.dataset.musiclessStatus = status;
+    const hasMusic = String(!!session.musicDetected);
+    if (this.el.dataset.music !== hasMusic) this.el.dataset.music = hasMusic;
     // A toggle while it is one (named for what it does, pressed while it does
     // it); setup and a failure open something instead.
     const toggle = status !== "setup" && status !== "failed";
@@ -258,9 +263,13 @@ export class Button {
     if (session.failure !== this.shownFailure) {
       this.shownFailure = session.failure;
       if (session.failure) {
-        const { action, title, message, describe } = session.failure;
+        const { action, title, message, describe, diagnostics } = session.failure;
         this.recoveryTitle.textContent = title;
         this.recoveryMessage.textContent = describe ? message : "";
+        this.recoveryDiag.textContent = diagnostics ?? "";
+        this.recoveryDiag.hidden = !diagnostics;
+        this.copyErrBtn.hidden = !diagnostics;
+        this.copyErrBtn.textContent = "Copy error";
         attr(this.recovery, "aria-describedby", this.recoveryMessage.textContent ? this.recoveryMessage.id : null);
         // Where nothing can help (a locked video, say), the music is the one
         // choice left, so it becomes the main action.
@@ -374,15 +383,23 @@ export class Button {
     // Its title and reason are written by render(), before it first shows.
     this.recoveryTitle = html("p", { className: "musicless-dialog__title", id: `${id}-title` });
     this.recoveryMessage = html("p", { className: "musicless-dialog__message", id: `${id}-message` });
+    this.recoveryDiag = html("pre", { className: "musicless-dialog__diag", hidden: true });
+    this.copyErrBtn = this.action("copy", () => {
+      const text = this.recoveryDiag.textContent;
+      if (!text) return;
+      navigator.clipboard?.writeText(text).then(() => {
+        this.copyErrBtn.textContent = "Copied!";
+        setTimeout(() => { this.copyErrBtn.textContent = "Copy error"; }, 1500);
+      }).catch(() => {});
+    });
+    this.copyErrBtn.textContent = "Copy error";
+    this.copyErrBtn.hidden = true;
     this.retryBtn = this.action("retry", () => this.session.retry());
     this.retryBtn.classList.add("musicless-dialog__action--main");
     this.returnBtn = this.action("original", () => this.session.turnOff());
     this.returnBtn.textContent = TEXT.original;
-    // The way out first, as a quiet text button; the action that keeps the
-    // music off last, where dialogs put their main one, and focused. The
-    // dialog itself is focused when its one action is the music (openRecovery).
     const panel = setLanguage(html("div", { className: "musicless-dialog", hidden: true, tabIndex: -1 }, this.recoveryTitle,
-      this.recoveryMessage, html("div", { className: "musicless-dialog__actions" }, this.returnBtn, this.retryBtn)));
+      this.recoveryMessage, this.recoveryDiag, html("div", { className: "musicless-dialog__actions" }, this.copyErrBtn, this.returnBtn, this.retryBtn)));
     panel.setAttribute("role", "alertdialog");
     panel.setAttribute("aria-labelledby", this.recoveryTitle.id);
     keepKeys(panel, { all: true });
@@ -513,8 +530,9 @@ export class Button {
       this.el.dataset.place = place;
       const corner = place === "corner";
       const rtl = corner && getComputedStyle(host).direction === "rtl";
-      this.el.style.left = rtl ? "8px" : "";
-      this.el.style.right = corner && !rtl ? "8px" : "";
+      // Place corner button at top-left (top-right in RTL) so it never collides with YouTube's top-right Mute & CC icons.
+      this.el.style.left = corner && !rtl ? "8px" : "";
+      this.el.style.right = corner && rtl ? "8px" : "";
       this.el.style.display = "";
     } else {
       this.el.remove();

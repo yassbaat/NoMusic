@@ -14,15 +14,12 @@
         <img src="icons/musicless-logo-ink.svg" alt="Musicless" height="26" />
       </picture>
     </header>
-    <!-- Until the user turns Musicless on: the disclosure and its one action, as
-         on the first-run page. -->
     <section id="consent" hidden>
       <h1 data-i18n="setup_heading"></h1>
       <p class="hint"><span data-i18n="consent_text"></span> <a id="privacy" target="_blank" rel="noopener noreferrer" data-i18n="link_privacy"></a></p>
       <div class="actions"><button type="button" class="primary" id="accept" data-i18n="consent_accept"></button></div>
     </section>
 
-    <!-- Then the one setting: the row is its switch. -->
     <section id="settings" hidden>
       <label class="setting">
         <span data-i18n="popup_autostart_label"></span>
@@ -30,6 +27,112 @@
       </label>
       <p class="hint" id="oneVideo"></p>
       <p class="hint" id="done" role="status" data-i18n="done_text" hidden></p>
+
+      <div class="mode-tabs" role="tablist" aria-label="Settings mode">
+        <button type="button" role="tab" id="tabEasy" class="mode-tab" aria-selected="true">Easy</button>
+        <button type="button" role="tab" id="tabAdvanced" class="mode-tab" aria-selected="false">Advanced</button>
+      </div>
+
+      <div id="easyPanel" class="easy-panel">
+        <div class="preset-list" role="radiogroup" aria-label="Music removal level">
+          <button type="button" class="preset-card" data-preset="easy" role="radio" aria-checked="false">
+            <span class="preset-head">
+              <span class="preset-name">Easy</span>
+              <span class="preset-tag">Keep SFX</span>
+            </span>
+            <span class="preset-desc">Removes clear music while keeping engines, cars, and natural background sounds.</span>
+          </button>
+
+          <button type="button" class="preset-card" data-preset="medium" role="radio" aria-checked="true">
+            <span class="preset-head">
+              <span class="preset-name">Medium</span>
+              <span class="preset-tag preset-tag--rec">Recommended</span>
+            </span>
+            <span class="preset-desc">Removes almost all music while preserving voices and natural sound effects.</span>
+          </button>
+
+          <button type="button" class="preset-card" data-preset="strict" role="radio" aria-checked="false">
+            <span class="preset-head">
+              <span class="preset-name">Strict</span>
+              <span class="preset-tag">Voices only</span>
+            </span>
+            <span class="preset-desc">Removes all music and background noise—keeps only speech.</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="advancedPanel" hidden>
+        <div class="setting-group">
+          <label class="setting-field" for="mode">
+            <span class="setting-label" data-i18n="popup_mode_label">Removal mode</span>
+            <select id="mode" class="select">
+              <option value="music-only" data-i18n="popup_mode_music_only">Music only (keep ambient &amp; SFX)</option>
+              <option value="voices-only" data-i18n="popup_mode_voices_only">Voices only (remove all background noise)</option>
+            </select>
+          </label>
+          <p class="hint" id="modeHint"></p>
+
+          <label class="setting-field" for="model">
+            <span class="setting-label" data-i18n="popup_model_label">AI model</span>
+            <select id="model" class="select">
+              <option value="bandsplit-hq" data-i18n="popup_model_bandsplit">Band-Split HQ (Recommended — keeps engines/SFX)</option>
+              <option value="spleeter-int8" data-i18n="popup_model_spleeter">Spleeter (INT8, 19 MB — fastest, voices only)</option>
+              <option value="tiger-dnr" data-i18n="popup_model_tiger">TIGER-DnR (3-stem INT8, 7 MB — experimental)</option>
+            </select>
+          </label>
+          <p class="hint" id="modelHint"></p>
+        </div>
+
+        <div class="setting-group">
+          <label class="setting-field" id="windowFramesRow" for="windowFrames">
+            <span class="setting-label">Speed / Window size</span>
+            <select id="windowFrames" class="select">
+              <option value="128">Ultra-Fast (~3 s windows)</option>
+              <option value="256">Balanced (~6 s windows)</option>
+              <option value="512">Long (~12 s windows)</option>
+            </select>
+          </label>
+
+          <label class="setting-field" id="musicWeightRow" for="musicWeight">
+            <span class="setting-label-row">
+              <span class="setting-label">Music removal strength</span>
+              <span class="setting-value" id="musicWeightValue">1.5×</span>
+            </span>
+            <input type="range" id="musicWeight" class="slider" min="0.2" max="4.0" step="0.1" value="1.5" />
+            <span class="slider-hint">Lower keeps engines/cars/crowd · Higher strips heavy music</span>
+          </label>
+
+          <label class="setting-field" id="ambientFloorRow" for="ambientFloor">
+            <span class="setting-label-row">
+              <span class="setting-label">Keep ambient &amp; SFX (engines, cars)</span>
+              <span class="setting-value" id="ambientFloorValue">0%</span>
+            </span>
+            <input type="range" id="ambientFloor" class="slider" min="0" max="30" step="1" value="0" />
+            <span class="slider-hint">0% = max music removal · 2–6% keeps extra ambience</span>
+          </label>
+        </div>
+
+        <label class="setting setting--compact" id="keepHighsRow">
+          <span>Crisp highs (keep &gt;11 kHz clarity)</span>
+          <input type="checkbox" id="keepHighs" class="switch" role="switch" />
+        </label>
+
+        <label class="setting setting--compact">
+          <span data-i18n="popup_webgpu_label">Hardware acceleration (WebGPU)</span>
+          <input type="checkbox" id="webgpu" class="switch" role="switch" />
+        </label>
+
+        <div class="diagnostics-box">
+          <div class="diagnostics-header">
+            <span class="setting-label">Status &amp; Diagnostics</span>
+            <div>
+              <button type="button" id="resetDefaults" class="copy-btn">Reset defaults</button>
+              <button type="button" id="copyDiag" class="copy-btn">Copy</button>
+            </div>
+          </div>
+          <pre id="diagText" class="diagnostics-text">Ready — play a video to see timing &amp; status.</pre>
+        </div>
+      </div>
     </section>
 
     <a class="row" id="help" href="https://github.com/ieasybooks/musicless#using-musicless" target="_blank">
