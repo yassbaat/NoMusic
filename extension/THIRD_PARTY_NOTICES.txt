@@ -4,7 +4,7 @@ Musicless - licenses and notices
 Musicless is released under the MIT License (licenses/musicless-LICENSE.txt).
 It includes the following third-party software and data.
 
-Spleeter 2-stem model (model/spleeter-2stems.onnx)
+Spleeter 2-stem model (model/spleeter-2stems.int8.onnx)
   Copyright (c) 2019-present, Deezer SA. MIT License (licenses/spleeter-LICENSE.txt).
   The source code and pre-trained models are distributed under the MIT license:
   Hennequin, Khlif, Voituret and Moussallam, "Spleeter: a fast and efficient music
@@ -12,7 +12,23 @@ Spleeter 2-stem model (model/spleeter-2stems.onnx)
   5(50), 2154 (2020). https://github.com/deezer/spleeter
   Musicless uses the ONNX export of these weights published by the sherpa-onnx project
   (https://github.com/k2-fsa/sherpa-onnx), merges its two networks into one graph and
-  stores the weights at half precision (tools/build_model.py).
+  uses per-channel INT8 weight quantization (tools/build_model.py).
+  Packaged SHA-256: 8fb896df235805bda8422b9e6966b8df55d4e3f4f474e070183f818cac811d7e
+
+Band-Split HQ (model/bandsplit-hq.onnx)
+  Source of this ONNX file: https://files.ieasybooks.com/musicless/models/musicless-057482844476ac17c113c18c71ac1fa061ee3fd8fdd5805dbd9610e38d19661a.onnx
+  Included with permission for distribution in Musicless. The Musicless MIT
+  license does not apply to these weights. No separate license for use or
+  redistribution of the weights is specified here.
+
+TIGER-DnR (model/tiger-dnr.int8.onnx)
+  Upstream model: https://huggingface.co/JusperLee/TIGER-DnR
+  Mohan Xu, Kai Li, Guo Chen and Xiaolin Hu (Tsinghua University).
+  The upstream model card specifies Apache License 2.0 (licenses/Apache-2.0.txt).
+  The file used here is an INT8 ONNX conversion, not the original checkpoint.
+  Its checksum is pinned; the converter and exact source revision are not
+  documented in this repository.
+  Packaged SHA-256: 2189859ac7e89cf4d9d284c6f393e737aaa2b3233ed7ee424ad622012bce7bca
 
 ONNX Runtime Web 1.30.0 (vendor/)
   Copyright (c) Microsoft Corporation. MIT License (licenses/onnxruntime-LICENSE.txt).

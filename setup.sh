@@ -21,15 +21,15 @@ done
 npm ci --no-audit --no-fund
 npm run build
 
-read -r SPLEETER_URL SPLEETER_SHA256 ORT_VERSION ORT_SHA256 < <(python3 - <<'PY'
+read -r SPLEETER_URL SPLEETER_SHA256 ORT_VERSION ORT_SHA256 INT8_SHA256 TIGER_SHA256 < <(python3 - <<'PY'
 import json
 with open("tools/dependencies.json") as source:
     pins = json.load(source)
-print(*(pins[key] for key in ("spleeter_url", "spleeter_sha256", "ort_version", "ort_sha256")))
+print(*(pins[key] for key in ("spleeter_url", "spleeter_sha256", "ort_version", "ort_sha256")),
+      pins["extension_models"]["spleeter-2stems.int8.onnx"], pins["extension_models"]["tiger-dnr.int8.onnx"])
 PY
 )
 ORT_URL="https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-$ORT_VERSION.tgz"
-TIGER_SHA256="2189859ac7e89cf4d9d284c6f393e737aaa2b3233ed7ee424ad622012bce7bca"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -69,6 +69,11 @@ python3 -m venv "$work/venv"
 "$work/venv/bin/pip" install --quiet --disable-pip-version-check -r tools/model-requirements.txt
 "$work/venv/bin/python" tools/build_model.py "$work/spleeter" extension/model/spleeter-2stems.int8.onnx --quant int8
 
+if [[ "$(sha256 extension/model/spleeter-2stems.int8.onnx)" != "$INT8_SHA256" ]]; then
+  echo "Built Spleeter INT8 model does not match its pinned checksum." >&2
+  exit 1
+fi
+
 read -r BANDSPLIT_SHA256 BANDSPLIT_URL < <(python3 - <<'PY'
 import re
 text = open("landing/audio/config.js").read()
@@ -94,9 +99,7 @@ for file in \
   ort-wasm-simd-threaded.wasm \
   ort-wasm-simd-threaded.asyncify.mjs \
   ort-wasm-simd-threaded.asyncify.wasm; do
-  if [[ -f "$work/package/dist/$file" ]]; then
-    cp "$work/package/dist/$file" extension/vendor/
-  fi
+  cp "$work/package/dist/$file" extension/vendor/
 done
 
 if [[ $DEV == 1 ]]; then

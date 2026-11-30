@@ -3,7 +3,9 @@
 # to upload to the Chrome Web Store (and Edge Add-ons) or to share for "Load
 # unpacked", and dist/musicless-<version>-firefox.zip for Firefox Add-ons: the
 # same files with Firefox's manifest (tools/firefox-manifest.mjs).
-# Run ./setup.sh first: the model and the runtime are built, not committed.
+# Run ./setup.sh first; all three models (including the pinned TIGER-DnR
+# conversion) and the WASM/WebGPU runtime are required. dist/SHA256SUMS
+# covers both archives.
 # The zip holds the files git tracks in extension/ plus the built files,
 # so nothing else in the folder can slip in. In a source archive (git
 # archive, as submitted to Mozilla) the files in extension/ are the tracked
@@ -17,12 +19,20 @@ npm run build
 
 python3 - <<'PY'
 import hashlib, json, os, subprocess, sys, zipfile
+from pathlib import Path
 
-BUILT = ["content.bundle.js", "model/spleeter-2stems.onnx", "vendor/ort.wasm.min.mjs",
-         "vendor/ort-wasm-simd-threaded.mjs", "vendor/ort-wasm-simd-threaded.wasm"]
-for name in BUILT:
-    if not os.path.isfile(os.path.join("extension", name)):
-        sys.exit(f"Missing extension/{name}: run ./setup.sh first.")
+root = Path("extension")
+pins = json.loads(Path("tools/dependencies.json").read_text())
+verified = {f"model/{name}": sha for name, sha in pins["extension_models"].items()}
+for group in ("ort_files", "ort_webgpu_files"):
+    verified.update({f"vendor/{name}": sha for name, sha in pins[group].items()})
+for name, expected in verified.items():
+    if not (root / name).is_file():
+        sys.exit(f"Missing extension/{name}: run ./setup.sh (provide TIGER_URL for TIGER-DnR).")
+    actual = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f"Wrong SHA-256 for extension/{name}: expected {expected}, got {actual}.")
+
 if os.path.exists(".git"):
     listed = subprocess.run(["git", "ls-files", "-z", "extension"], check=True, capture_output=True, text=True).stdout
     tracked = {os.path.relpath(path, "extension") for path in listed.split("\0") if path}
@@ -30,16 +40,12 @@ else:
     tracked = {os.path.relpath(os.path.join(folder, name), "extension")
                for folder, _, names in os.walk("extension") for name in names}
     tracked = {name for name in tracked if not name.startswith(("model/", "vendor/", ".")) and "/." not in name}
-files = sorted(tracked | set(BUILT))
-
-# Only the tested build goes out: the model setup.sh builds, and no test key.
-manifest = json.load(open("extension/manifest.json"))
+# Only verified dependencies may enter the archive, even if someone tracked an old model.
+tracked = {name for name in tracked if not name.startswith(("model/", "vendor/"))}
+files = sorted(tracked | {"content.bundle.js", "licenses/Apache-2.0.txt"} | set(verified))
+manifest = json.loads((root / "manifest.json").read_text())
 if "musicless_test" in manifest:
     sys.exit("extension/manifest.json has the test harness's musicless_test key.")
-expected = json.load(open("tools/dependencies.json"))["model_sha256"]
-model = hashlib.sha256(open("extension/model/spleeter-2stems.onnx", "rb").read()).hexdigest()
-if model != expected:
-    sys.exit(f"extension/model/spleeter-2stems.onnx is not the model setup.sh builds (sha256 {model}).")
 
 def package(out, manifest_json=None):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -56,14 +62,16 @@ def package(out, manifest_json=None):
     digest = hashlib.sha256(open(out, "rb").read()).hexdigest()
     size = os.path.getsize(out) / 2**20
     print(f"{out}: {len(files)} files, {size:.1f} MiB\nsha256 {digest}")
+    return f"{digest}  {os.path.basename(out)}\n"
 
 version = manifest["version"]
 os.makedirs("dist", exist_ok=True)
 unpacked = sum(os.path.getsize(os.path.join("extension", name)) for name in files) / 2**20
 print(f"{len(files)} files, {unpacked:.1f} MiB unpacked")
-package(f"dist/musicless-{version}.zip")
+sums = package(f"dist/musicless-{version}.zip")
 # Firefox's manifest comes from tools/firefox-manifest.mjs, which the browser
 # tests use too.
-package(f"dist/musicless-{version}-firefox.zip", subprocess.run(
+sums += package(f"dist/musicless-{version}-firefox.zip", subprocess.run(
     ["node", "tools/firefox-manifest.mjs", "extension/manifest.json"], check=True, capture_output=True).stdout)
+Path("dist/SHA256SUMS").write_text(sums, encoding="ascii")
 PY

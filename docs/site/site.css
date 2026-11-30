@@ -1,0 +1,75 @@
+@font-face {
+  font-family: Alexandria;
+  src: url('./assets/alexandria-arabic.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+FB50-FDFF, U+FE70-FEFF;
+}
+:root {
+  color-scheme: light;
+  --paper: #f4ede0;
+  --ink: #1f1d1a;
+  --muted: #59544c;
+  --rule: #cfc5b4;
+  font: 100%/1.65 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 74rem; padding-inline: clamp(1.25rem, 5vw, 4rem); }
+h1, h2, p, ol { margin: 0; }
+a { color: inherit; text-underline-offset: .22em; }
+a:hover { text-decoration-thickness: 2px; }
+a:focus-visible { outline: 3px solid var(--ink); outline-offset: 4px; }
+:lang(ar) { font-family: Alexandria, -apple-system, BlinkMacSystemFont, sans-serif; }
+.masthead, footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.masthead { border-bottom: 1px solid var(--rule); min-height: 5.5rem; }
+.logo { display: block; width: auto; max-width: 55%; height: 2.6rem; }
+.lang { display: grid; place-items: center; min-height: 44px; padding-inline: .25rem; font-size: .95rem; }
+.hero {
+  display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 5%; align-items: center;
+  padding-block: clamp(2.75rem, 6vw, 5rem); border-bottom: 1px solid var(--rule);
+}
+.edition { color: var(--muted); font-size: .92rem; font-weight: 600; }
+.edition span { margin-inline: .3rem; }
+h1 { margin: .9rem 0 1.25rem; font-size: clamp(2.6rem, 5.4vw, 4.6rem); line-height: 1.03; letter-spacing: -.055em; font-weight: 650; }
+[dir=rtl] h1 { letter-spacing: normal; line-height: 1.3; font-weight: 620; }
+.intro { max-width: 35rem; color: var(--muted); font-size: 1.13rem; line-height: 1.6; }
+.actions { margin-block: 1.7rem .6rem; display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1.2rem; }
+.download, .checksum { display: inline-flex; align-items: center; min-height: 44px; }
+.download { background: var(--ink); color: var(--paper); padding: .8rem 1.15rem; gap: .75rem; border-radius: .55rem; text-decoration: none; font-weight: 650; }
+.download:hover { background: #433e35; }
+.download small { font-size: .78rem; font-weight: 450; border-inline-start: 1px solid #8d877c; padding-inline-start: .75rem; }
+[dir=rtl] .download small { border-inline: 0; border-right: 1px solid #8d877c; padding: 0 .75rem 0 0; }
+.checksum { gap: .3em; font-size: .94rem; }
+.platform, footer { font-size: .88rem; color: var(--muted); }
+/* The grooves frame the upstream broken-note mark like a record label. */
+.record {
+  aspect-ratio: 1; border-radius: 50%; width: 100%; max-width: 19rem; justify-self: center;
+  display: grid; place-items: center; background: repeating-radial-gradient(circle, #282622 0 2px, #33302b 3px, #282622 4px 8px);
+}
+.record img { display: block; width: 57%; height: 57%; padding: 13%; border-radius: 50%; background: var(--ink); }
+.guide { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 8%; padding-block: 2.6rem 3.4rem; }
+h2 { font-size: 1.5rem; line-height: 1.4; font-weight: 650; margin-bottom: 1rem; }
+ol { padding-inline-start: 1.6rem; }
+li { padding-inline-start: .45rem; }
+li + li, aside p + p { margin-top: .7rem; }
+li::marker { font-weight: 650; color: var(--muted); }
+code { font: .88em/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+aside { border-inline-start: 2px solid var(--rule); padding-inline-start: 1.5rem; align-self: start; }
+aside p { color: var(--muted); }
+footer { padding-block: .9rem 1.7rem; border-top: 1px solid var(--rule); flex-wrap: wrap; gap: 0 2rem; }
+footer a { display: inline-block; padding-block: .7rem; }
+@media (max-width: 44rem) {
+  .masthead { min-height: 4.5rem; }
+  .logo { height: 2.2rem; }
+  .hero, .guide { display: block; }
+  .hero { position: relative; padding-block: 2.1rem; }
+  .edition { padding-block: .5rem; }
+  .record { position: absolute; inset-inline-end: .2rem; inset-block-start: 1.2rem; width: 3.45rem; }
+  h1 { margin-block-start: 1.5rem; }
+  .intro { font-size: 1.05rem; }
+  .guide { padding-block: 2rem; }
+  aside { margin-top: 2.2rem; }
+  footer { display: block; }
+}

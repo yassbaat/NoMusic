@@ -8,5 +8,14 @@
     "ort-wasm-simd-threaded.mjs": "e13f7f94fc51b4ca72b12faeb1ee95f4ace6dfbc8939bc718aabdc0a27c4299b",
     "ort-wasm-simd-threaded.wasm": "3398c10d07d229bd91b364548e130e0e51a8e5704b88c7c083ebbeb78842dee2"
   },
-  "model_sha256": "3dc5eaf764fc3c12daa4b69a295be426eb0870dbd400afe09c18d0f66e3a50de"
+  "ort_webgpu_files": {
+    "ort.webgpu.min.mjs": "3dffff71811bc13a3a3d9591c57ca5ee5735b8f5f3eaf789510b02bb040ae3a0",
+    "ort-wasm-simd-threaded.asyncify.mjs": "3d1c85995364bb643302fc6fd877a0c3ba5ae72401815e0f24828a53d9191e28",
+    "ort-wasm-simd-threaded.asyncify.wasm": "39f9f0894d478800487ed9f7dbe92618498db320cf55c8e3d89adff8dce658da"
+  },
+  "extension_models": {
+    "spleeter-2stems.int8.onnx": "8fb896df235805bda8422b9e6966b8df55d4e3f4f474e070183f818cac811d7e",
+    "bandsplit-hq.onnx": "057482844476ac17c113c18c71ac1fa061ee3fd8fdd5805dbd9610e38d19661a",
+    "tiger-dnr.int8.onnx": "2189859ac7e89cf4d9d284c6f393e737aaa2b3233ed7ee424ad622012bce7bca"
+  }
 }
